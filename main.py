@@ -71,7 +71,6 @@ async def setup_lucide_emojis():
 
         for name, svg_data in LUCIDE_SVGS.items():
             png_bytes = cairosvg.svg2png(bytestring=svg_data.encode("utf-8"))
-            # حفظ نسخة PNG محلياً أيضاً
             with open(f"{name}.png", "wb") as f:
                 f.write(png_bytes)
 
@@ -162,7 +161,6 @@ def create_status_card(status_type: str, badge_text: str, title: str, subtitle: 
     draw.text((125, 36), badge_text.upper(), fill=border_color, font=font_badge, anchor="lm")
     draw.text((125, 68), shape_ar(title), fill=(255, 255, 255, 255), font=font_title, anchor="lm")
 
-    # معالجة السطور المتعددة في النص الفرعي
     lines = subtitle.split("\n")
     for idx, line in enumerate(lines):
         draw.text((125, 98 + (idx * 20)), shape_ar(line), fill=(165, 165, 170, 255), font=font_sub, anchor="lm")
@@ -184,7 +182,7 @@ def create_status_card(status_type: str, badge_text: str, title: str, subtitle: 
 
 
 # =====================================================================
-# توليد كرت الإحصائيات / البروفايل (بدون كلمة AURA وبدون إيموجيات آيفون)
+# توليد كرت الإحصائيات / البروفايل (بدون إيموجيات آيفون)
 # =====================================================================
 def create_profile_card(username, avatar_bytes, level_text="1", voice_prog=0.75, chat_prog=0.55):
     width, height = 720, 240
@@ -334,7 +332,6 @@ async def on_message(message: discord.Message):
 
     content = message.content.strip()
 
-    # دعم أمر "برا @user"
     if content.startswith("برا ") or content == "برا":
         ctx = await bot.get_context(message)
         if message.mentions:
@@ -344,7 +341,6 @@ async def on_message(message: discord.Message):
             await message.reply(file=discord.File(card, filename="usage_ban.png"))
         return
 
-    # دعم "قفل" و "فتح" بدون بادئة أو بالبادئة
     if content == "قفل":
         ctx = await bot.get_context(message)
         await lock_channel(ctx)
@@ -358,7 +354,6 @@ async def on_message(message: discord.Message):
     await bot.process_commands(message)
 
 
-# 1. أمر البان (#ban @user)
 @bot.command(name="ban")
 async def ban_member(ctx, member: discord.Member = None):
     if not member:
@@ -393,7 +388,6 @@ async def ban_member(ctx, member: discord.Member = None):
     await ctx.reply(file=discord.File(card, filename="ban_prompt.png"), view=view)
 
 
-# 2. أمر الميوت (#mute @user [time])
 @bot.command(name="mute")
 async def mute_member(ctx, member: discord.Member = None, duration: str = None):
     if not member:
@@ -439,7 +433,6 @@ async def mute_member(ctx, member: discord.Member = None, duration: str = None):
         await ctx.reply(file=discord.File(card, filename="failed_mute.png"))
 
 
-# 3. أمر فك الكتم (#unmute @user)
 @bot.command(name="unmute")
 async def unmute_member(ctx, member: discord.Member = None):
     if not member:
@@ -473,7 +466,6 @@ async def unmute_member(ctx, member: discord.Member = None):
         await ctx.reply(file=discord.File(card, filename="failed_unmute.png"))
 
 
-# 4. أمر قفل الروم (#قفل أو #lock)
 @bot.command(name="قفل", aliases=["lock"])
 async def lock_channel(ctx):
     if not ctx.author.guild_permissions.manage_channels:
@@ -489,7 +481,6 @@ async def lock_channel(ctx):
     await ctx.reply(file=discord.File(card, filename="locked.png"))
 
 
-# 5. أمر فتح الروم (#فتح أو #unlock)
 @bot.command(name="فتح", aliases=["unlock"])
 async def unlock_channel(ctx):
     if not ctx.author.guild_permissions.manage_channels:
@@ -505,7 +496,6 @@ async def unlock_channel(ctx):
     await ctx.reply(file=discord.File(card, filename="unlocked.png"))
 
 
-# 6. أمر الأفاتار (#avatar @user)
 @bot.command(name="avatar")
 async def show_avatar(ctx, member: discord.Member = None):
     member = member or ctx.author
@@ -514,7 +504,6 @@ async def show_avatar(ctx, member: discord.Member = None):
     await ctx.reply(embed=embed)
 
 
-# 7. أمر البروفايل (#profile @user)
 @bot.command(name="profile", aliases=["احصائيات", "صور"])
 async def show_profile(ctx, member: discord.Member = None):
     member = member or ctx.author
@@ -543,8 +532,7 @@ async def handle_health(request):
 
 async def start_web_server():
     app = web.Application()
-    app.router.add_get("/", handle_health)
-    app.router.add_head("/", handle_health)
+    app.router.add_route("*", "/", handle_health)
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.environ.get("PORT", 10000))
