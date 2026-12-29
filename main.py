@@ -20,6 +20,7 @@ PREFIX = "#"
 STATS_FILE = "stats_data.json"
 SECURITY_FILE = "security_data.json"
 MEDIA_ROLE_NAMES = ["صور", "Media", "Photos", "Images"]
+SELF_LOG_DISCONNECT = True
 
 LOG_CHANNELS = {
     "mute": "mute-logs",
@@ -68,12 +69,13 @@ LUCIDE_SVGS = {
 }
 
 BOT_EMOJIS = {}
+PNG_ICONS = {}
 voice_sessions = {}
 channel_start_times = {}
+bot_ignore_role_change = set()
 
 
 def ic(name: str) -> str:
-    """إرجاع نص الإيموجي المخصص من Lucide"""
     e = BOT_EMOJIS.get(name)
     return str(e) if e else "•"
 
@@ -128,10 +130,8 @@ def add_voice_seconds(guild_id: int, user_id: int, seconds: int):
 # إصلاح انعكاس الكلام العربي في الصور (Pillow)
 # =====================================================================
 def shape_ar(text: str) -> str:
-    """معالجة النص العربي بشكل صحيح ومنع انعكاس الحروف والأسطر"""
     if not text:
         return ""
-    # تقسيم النص إذا كان يحتوي على بادئة إنجليزية مثل Reason:
     if ":" in text and any("\u0600" <= ch <= "\u06FF" for ch in text):
         prefix_part, rest = text.split(":", 1)
         if not any("\u0600" <= ch <= "\u06FF" for ch in prefix_part):
@@ -160,6 +160,23 @@ def get_font(size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.load_default()
 
 
+def render_svg_icon(name: str, color_hex: str = "#9CA3AF", size: int = 22) -> Image.Image | None:
+    cache_key = f"{name}_{color_hex}_{size}"
+    if cache_key in PNG_ICONS:
+        return PNG_ICONS[cache_key]
+    svg = LUCIDE_SVGS.get(name)
+    if not svg:
+        return None
+    svg_colored = re.sub(r'stroke="[^"]+"', f'stroke="{color_hex}"', svg)
+    try:
+        png_bytes = cairosvg.svg2png(bytestring=svg_colored.encode("utf-8"), output_width=size, output_height=size)
+        img = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+        PNG_ICONS[cache_key] = img
+        return img
+    except Exception:
+        return None
+
+
 async def setup_lucide_emojis():
     try:
         existing_emojis = await bot.fetch_application_emojis()
@@ -177,12 +194,11 @@ async def setup_lucide_emojis():
 
 
 # =====================================================================
-# رسم الكروت (بدون إيموجيات آيفون)
+# رسم الكروت وصور اللوقات الصوتية والأمنية
 # =====================================================================
 def draw_vector_icon(draw: ImageDraw.Draw, icon_type: str, cx: int, cy: int):
     color = (255, 255, 255, 255)
     w = 3
-
     if icon_type == "failed":
         s = 12
         draw.line([(cx - s, cy - s), (cx + s, cy + s)], fill=color, width=w)
@@ -192,19 +208,11 @@ def draw_vector_icon(draw: ImageDraw.Draw, icon_type: str, cx: int, cy: int):
         draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=color, width=w)
         draw.line([(cx - 10, cy - 10), (cx + 10, cy + 10)], fill=color, width=w)
     elif icon_type == "muted":
-        draw.polygon(
-            [(cx - 14, cy - 5), (cx - 7, cy - 5), (cx + 1, cy - 12),
-             (cx + 1, cy + 12), (cx - 7, cy + 5), (cx - 14, cy + 5)],
-            outline=color, width=2,
-        )
+        draw.polygon([(cx - 14, cy - 5), (cx - 7, cy - 5), (cx + 1, cy - 12), (cx + 1, cy + 12), (cx - 7, cy + 5), (cx - 14, cy + 5)], outline=color, width=2)
         draw.line([(cx + 6, cy - 5), (cx + 14, cy + 5)], fill=color, width=2)
         draw.line([(cx + 14, cy - 5), (cx + 6, cy + 5)], fill=color, width=2)
     elif icon_type in ("unmuted", "role_add", "clear"):
-        draw.polygon(
-            [(cx - 14, cy - 5), (cx - 7, cy - 5), (cx + 1, cy - 12),
-             (cx + 1, cy + 12), (cx - 7, cy + 5), (cx - 14, cy + 5)],
-            outline=color, width=2,
-        )
+        draw.polygon([(cx - 14, cy - 5), (cx - 7, cy - 5), (cx + 1, cy - 12), (cx + 1, cy + 12), (cx - 7, cy + 5), (cx - 14, cy + 5)], outline=color, width=2)
         draw.arc([cx + 2, cy - 7, cx + 10, cy + 7], start=-60, end=60, fill=color, width=2)
         draw.arc([cx + 5, cy - 11, cx + 16, cy + 11], start=-60, end=60, fill=color, width=2)
     elif icon_type in ("locked", "role_remove"):
@@ -267,65 +275,153 @@ def create_status_card(status_type: str, badge_text: str, title: str, subtitle: 
     return out
 
 
-def create_security_summary_card(action_title: str, exec_name: str, exec_av, victim_name: str, victim_av, room_name: str, offense_num: int, roles_removed_count: int, in_room_count: int):
-    """بطاقة الملخص الأمني المرفقة أسفل إيمبد log-mklba المطابقة للصورة"""
-    width, height = 680, 250
+def paste_round_avatar(img: Image.Image, av_bytes: bytes | None, x: int, y: int, size: int = 34, border_color=None):
+    draw = ImageDraw.Draw(img)
+    if border_color:
+        draw.ellipse([x - 2, y - 2, x + size + 2, y + size + 2], outline=border_color, width=2)
+    if av_bytes:
+        try:
+            av = Image.open(io.BytesIO(av_bytes)).convert("RGBA").resize((size, size))
+            mask = Image.new("L", (size, size), 0)
+            ImageDraw.Draw(mask).ellipse([0, 0, size, size], fill=255)
+            img.paste(av, (x, y), mask)
+            return
+        except Exception:
+            pass
+    draw.ellipse([x, y, x + size, y + size], fill=(60, 63, 70, 255))
+
+
+async def build_voice_section_image(title: str, subtitle_icon: str, subtitle_text: str, duration_str: str, members_data: list[dict], extra_section: dict | None = None) -> io.BytesIO:
+    """توليد صورة الروم الصوتي (mute / deafen / move / disconnect) بنفس شكل الصور"""
+    width = 620
+    visible_members = members_data[:8]
+    extra_count = max(0, len(members_data) - len(visible_members))
+    rows_h = len(visible_members) * 48 + (28 if extra_count else 0)
+    extra_h = 0
+    if extra_section:
+        extra_vis = extra_section["members"][:4]
+        extra_h = 105 + len(extra_vis) * 46
+
+    height = 128 + rows_h + extra_h
+    img = Image.new("RGBA", (width, height), (20, 21, 24, 255))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle([6, 6, width - 6, height - 6], radius=16, fill=(20, 21, 24, 255), outline=(42, 44, 49, 255), width=2)
+
+    f_title = get_font(22)
+    f_sub = get_font(15)
+    f_dur = get_font(19)
+    f_name = get_font(18)
+    f_lbl = get_font(12)
+
+    y = 26
+    if extra_section:
+        draw.text((26, y), "FROM", fill=(150, 154, 162, 255), font=f_lbl)
+        y += 26
+
+    vol_icon = render_svg_icon("lucide_volume_2", "#22C55E", 26)
+    if vol_icon:
+        img.paste(vol_icon, (26, y), vol_icon)
+    draw.text((62, y + 12), shape_ar(title), fill=(255, 255, 255, 255), font=f_title, anchor="lm")
+    draw.text((width - 26, y + 12), duration_str, fill=(34, 197, 94, 255), font=f_dur, anchor="rm")
+    y += 38
+
+    sub_ic = render_svg_icon(subtitle_icon, "#9CA3AF", 18)
+    if sub_ic:
+        img.paste(sub_ic, (28, y), sub_ic)
+    draw.text((54, y + 9), shape_ar(subtitle_text), fill=(156, 163, 175, 255), font=f_sub, anchor="lm")
+    y += 38
+
+    for m in visible_members:
+        paste_round_avatar(img, m.get("av"), 28, y, 34, (239, 68, 68, 255) if m.get("highlight") else None)
+        draw.text((76, y + 17), shape_ar(m["name"]), fill=(235, 237, 240, 255), font=f_name, anchor="lm")
+        ix = width - 34
+        if m.get("deaf"):
+            dic = render_svg_icon("lucide_headphone_off", "#EF4444" if m.get("highlight") else "#9CA3AF", 20)
+            if dic:
+                img.paste(dic, (ix - 20, y + 7), dic)
+                ix -= 34
+        if m.get("mute"):
+            mic = render_svg_icon("lucide_mic_off", "#EF4444" if m.get("highlight") else "#9CA3AF", 20)
+            if mic:
+                img.paste(mic, (ix - 20, y + 7), mic)
+        y += 48
+
+    if extra_count:
+        draw.text((28, y + 10), f"+{extra_count} more", fill=(156, 163, 175, 255), font=f_sub)
+        y += 32
+
+    if extra_section:
+        y += 8
+        draw.line([(24, y), (width - 24, y)], fill=(46, 48, 54, 255), width=2)
+        y += 20
+        draw.text((26, y), "TO", fill=(150, 154, 162, 255), font=f_lbl)
+        y += 26
+        if vol_icon:
+            img.paste(vol_icon, (26, y), vol_icon)
+        draw.text((62, y + 12), shape_ar(extra_section["title"]), fill=(255, 255, 255, 255), font=f_title, anchor="lm")
+        draw.text((width - 26, y + 12), extra_section["duration"], fill=(34, 197, 94, 255), font=f_dur, anchor="rm")
+        y += 38
+        mic_to = render_svg_icon("lucide_move", "#9CA3AF", 18)
+        if mic_to:
+            img.paste(mic_to, (28, y), mic_to)
+        draw.text((54, y + 9), shape_ar(extra_section["subtitle"]), fill=(156, 163, 175, 255), font=f_sub, anchor="lm")
+        y += 38
+        for m in extra_section["members"][:4]:
+            paste_round_avatar(img, m.get("av"), 28, y, 34, (239, 68, 68, 255) if m.get("highlight") else None)
+            draw.text((76, y + 17), shape_ar(m["name"]), fill=(235, 237, 240, 255), font=f_name, anchor="lm")
+            y += 46
+
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    out.seek(0)
+    return out
+
+
+def create_security_summary_card(action_title: str, exec_name: str, exec_av, victim_name: str, victim_av, room_name: str, offense_num: int, roles_removed_count: int, in_room_count: int, incident_id: int):
+    width, height = 760, 310
     img = Image.new("RGBA", (width, height), (24, 25, 28, 255))
     draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle([6, 6, width - 6, height - 6], radius=16, fill=(24, 25, 28, 255), outline=(48, 50, 56, 255), width=2)
 
-    draw.rounded_rectangle([6, 6, width - 6, height - 6], radius=14, fill=(24, 25, 28, 255), outline=(45, 47, 52, 255), width=2)
+    f_xs = get_font(13)
+    f_sm = get_font(16)
+    f_md = get_font(24)
 
-    f_xs = get_font(11)
-    f_sm = get_font(13)
-    f_md = get_font(18)
-
-    # الشريط العلوي
-    draw.ellipse([22, 22, 30, 30], fill=(235, 69, 75, 255))
-    draw.text((38, 26), "System Security", fill=(180, 182, 188, 255), font=f_xs, anchor="lm")
+    draw.ellipse([26, 26, 36, 36], fill=(235, 69, 75, 255))
+    draw.text((46, 31), "Meklaba", fill=(195, 198, 204, 255), font=f_xs, anchor="lm")
     now_utc = datetime.now(timezone.utc).strftime("%b %d, %Y • %H:%M UTC")
-    draw.text((width - 22, 26), now_utc, fill=(140, 142, 148, 255), font=f_xs, anchor="rm")
+    draw.text((width - 26, 31), now_utc, fill=(145, 148, 154, 255), font=f_xs, anchor="rm")
 
-    draw.text((22, 54), action_title, fill=(255, 255, 255, 255), font=f_md, anchor="lm")
+    draw.text((26, 66), shape_ar(action_title), fill=(255, 255, 255, 255), font=f_md, anchor="lm")
+    draw.rounded_rectangle([24, 96, width - 24, 168], radius=12, fill=(32, 34, 38, 255))
 
-    # صندوق المنفذ vs الضحية
-    draw.rounded_rectangle([20, 76, width - 20, 134], radius=10, fill=(32, 34, 38, 255))
+    paste_round_avatar(img, exec_av, 40, 110, 44, (235, 69, 75, 255))
+    draw.text((98, 122), shape_ar(exec_name), fill=(255, 255, 255, 255), font=f_sm, anchor="lm")
+    draw.text((98, 145), "Executor", fill=(235, 69, 75, 255), font=f_xs, anchor="lm")
 
-    def paste_round_av(av_bytes, x, y, size=40, border=(235, 69, 75, 255)):
-        draw.ellipse([x - 2, y - 2, x + size + 2, y + size + 2], outline=border, width=2)
-        if av_bytes:
-            try:
-                av = Image.open(io.BytesIO(av_bytes)).convert("RGBA").resize((size, size))
-                m = Image.new("L", (size, size), 0)
-                ImageDraw.Draw(m).ellipse([0, 0, size, size], fill=255)
-                img.paste(av, (x, y), m)
-            except Exception:
-                pass
+    draw.ellipse([364, 116, 396, 148], fill=(55, 25, 28, 255), outline=(235, 69, 75, 255), width=2)
+    mid_ic = render_svg_icon("lucide_mic_off" if "Mute" in action_title else "lucide_log_out", "#EF4444", 18)
+    if mid_ic:
+        img.paste(mid_ic, (371, 123), mid_ic)
 
-    paste_round_av(exec_av, 32, 85, 40, (235, 69, 75, 255))
-    draw.text((84, 96), shape_ar(exec_name), fill=(255, 255, 255, 255), font=f_sm, anchor="lm")
-    draw.text((84, 115), "Executor", fill=(235, 69, 75, 255), font=f_xs, anchor="lm")
+    paste_round_avatar(img, victim_av, 430, 110, 44, (88, 101, 242, 255))
+    draw.text((488, 122), shape_ar(victim_name), fill=(255, 255, 255, 255), font=f_sm, anchor="lm")
+    draw.text((488, 145), "Victim", fill=(88, 101, 242, 255), font=f_xs, anchor="lm")
 
-    # دائرة المنتصف
-    draw.ellipse([325, 92, 353, 120], fill=(55, 25, 28, 255), outline=(235, 69, 75, 255), width=2)
+    draw.text((28, 190), "Room", fill=(145, 148, 154, 255), font=f_xs)
+    draw.text((28, 212), shape_ar(room_name), fill=(255, 255, 255, 255), font=f_sm)
 
-    paste_round_av(victim_av, 375, 85, 40, (88, 101, 242, 255))
-    draw.text((427, 96), shape_ar(victim_name), fill=(255, 255, 255, 255), font=f_sm, anchor="lm")
-    draw.text((427, 115), "Victim", fill=(88, 101, 242, 255), font=f_xs, anchor="lm")
+    draw.text((430, 190), "Offense", fill=(145, 148, 154, 255), font=f_xs)
+    draw.text((430, 212), f"#{offense_num}", fill=(240, 178, 50, 255), font=f_sm)
 
-    # تفاصيل الروم والمخالفة
-    draw.text((24, 150), "Room", fill=(135, 138, 144, 255), font=f_xs, anchor="lm")
-    draw.text((24, 168), shape_ar(room_name), fill=(255, 255, 255, 255), font=f_sm, anchor="lm")
+    draw.text((28, 242), "Roles removed", fill=(145, 148, 154, 255), font=f_xs)
+    draw.text((28, 264), str(roles_removed_count), fill=(255, 255, 255, 255), font=f_sm)
 
-    draw.text((375, 150), "Offense", fill=(135, 138, 144, 255), font=f_xs, anchor="lm")
-    draw.text((375, 168), f"#{offense_num}", fill=(240, 178, 50, 255), font=f_sm, anchor="lm")
+    draw.text((430, 242), "Roles return", fill=(145, 148, 154, 255), font=f_xs)
+    draw.text((430, 264), "in 84h", fill=(255, 255, 255, 255), font=f_sm)
 
-    draw.text((24, 192), "Roles removed", fill=(135, 138, 144, 255), font=f_xs, anchor="lm")
-    draw.text((24, 210), str(roles_removed_count), fill=(255, 255, 255, 255), font=f_sm, anchor="lm")
-
-    draw.text((375, 192), "Roles return", fill=(135, 138, 144, 255), font=f_xs, anchor="lm")
-    draw.text((375, 210), "in 84h", fill=(255, 255, 255, 255), font=f_sm, anchor="lm")
-
-    draw.text((24, 234), f"In room • {in_room_count}", fill=(135, 138, 144, 255), font=f_xs, anchor="lm")
+    draw.text((28, 294), f"In room • {in_room_count}", fill=(145, 148, 154, 255), font=f_xs, anchor="lm")
+    draw.text((width - 28, 294), f"#{incident_id}", fill=(115, 118, 124, 255), font=f_xs, anchor="rm")
 
     out = io.BytesIO()
     img.save(out, format="PNG")
@@ -362,15 +458,7 @@ def create_profile_card(username: str, avatar_bytes, level: int, voice_minutes: 
     draw.rounded_rectangle([width - 140, 50, width - 35, 76], radius=13, outline=role_color, width=2)
     draw.text((width - 87, 63), role_label, fill=role_color, font=f_small, anchor="mm")
 
-    if avatar_bytes:
-        try:
-            av = Image.open(io.BytesIO(avatar_bytes)).convert("RGBA").resize((90, 90))
-            mask = Image.new("L", (90, 90), 0)
-            ImageDraw.Draw(mask).ellipse([0, 0, 90, 90], fill=255)
-            draw.ellipse([32, 52, 128, 148], outline=(140, 90, 250, 255), width=3)
-            img.paste(av, (35, 55), mask)
-        except Exception:
-            pass
+    paste_round_avatar(img, avatar_bytes, 35, 55, 90, (140, 90, 250, 255))
 
     draw.text((145, 65), shape_ar(username), fill=(255, 255, 255, 255), font=f_name)
     draw.rounded_rectangle([145, 95, 205, 118], radius=11, fill=(210, 150, 40, 255))
@@ -396,27 +484,11 @@ def create_profile_card(username: str, avatar_bytes, level: int, voice_minutes: 
 
 
 # =====================================================================
-# نظام اللوقات الصوتية والأمنية بالـ Embeds + Lucide Icons
+# نظام اللوقات الصوتية والأمنية (إيمبد + صورة)
 # =====================================================================
 def get_log_channel(guild: discord.Guild, key: str) -> discord.TextChannel | None:
     target_name = LOG_CHANNELS[key]
     return discord.utils.find(lambda c: isinstance(c, discord.TextChannel) and c.name == target_name, guild.channels)
-
-
-def format_room_members(channel: discord.VoiceChannel | discord.StageChannel | None) -> str:
-    if not channel or not channel.members:
-        return "No members in room"
-    lines = []
-    for m in channel.members[:15]:
-        badges = []
-        if m.voice:
-            if m.voice.mute or m.voice.self_mute:
-                badges.append(ic("lucide_mic_off"))
-            if m.voice.deaf or m.voice.self_deaf:
-                badges.append(ic("lucide_headphone_off"))
-        suffix = f" {' '.join(badges)}" if badges else ""
-        lines.append(f"• {m.display_name}{suffix}")
-    return "\n".join(lines)
 
 
 def format_duration_since(channel_id: int) -> str:
@@ -429,11 +501,31 @@ def format_duration_since(channel_id: int) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-async def find_voice_audit_executor(guild: discord.Guild, action: discord.AuditLogAction, target_id: int | None = None):
-    await asyncio.sleep(0.6)
+async def collect_members_snapshot(channel: discord.VoiceChannel | discord.StageChannel | None, target_id: int | None = None) -> list[dict]:
+    if not channel:
+        return []
+    result = []
+    for m in channel.members[:10]:
+        av = None
+        try:
+            av = await m.display_avatar.read()
+        except Exception:
+            pass
+        result.append({
+            "name": m.display_name,
+            "av": av,
+            "mute": bool(m.voice and (m.voice.mute or m.voice.self_mute)),
+            "deaf": bool(m.voice and (m.voice.deaf or m.voice.self_deaf)),
+            "highlight": (target_id is not None and m.id == target_id),
+        })
+    return result
+
+
+async def find_audit_executor(guild: discord.Guild, action: discord.AuditLogAction, target_id: int | None = None):
+    await asyncio.sleep(0.7)
     try:
         async for entry in guild.audit_logs(limit=6, action=action):
-            if (datetime.now(timezone.utc) - entry.created_at).total_seconds() < 8:
+            if (datetime.now(timezone.utc) - entry.created_at).total_seconds() < 10:
                 if target_id is None or (entry.target and entry.target.id == target_id):
                     return entry.user
     except Exception:
@@ -459,10 +551,10 @@ async def send_mod_log(guild: discord.Guild, title: str, icon_key: str, executor
     await ch.send(embed=embed)
 
 
-async def handle_security_abuse(member: discord.Member, executor: discord.Member, action_label: str, channel: discord.VoiceChannel | discord.StageChannel | None):
-    """الحماية الأمنية المطابقة لـ log-mklba: إلغاء التعديل + سحب الرتب 84 ساعة"""
+async def handle_security_abuse(member: discord.Member, executor: discord.Member, action_label: str, channel: discord.VoiceChannel | discord.StageChannel | None, restored_roles: list[discord.Role] | None = None):
+    """مكلبة: إرجاع الإجراء/الرتب + سحب رتب المنفذ 84 ساعة + إيمبد وصورة في #log-mklba"""
     guild = member.guild
-    if executor.bot or executor.id == guild.owner_id or executor.guild_permissions.administrator:
+    if not executor or executor.bot or executor.id == guild.owner_id or executor.guild_permissions.administrator:
         return
 
     sec_ch = get_log_channel(guild, "security")
@@ -470,6 +562,7 @@ async def handle_security_abuse(member: discord.Member, executor: discord.Member
     SECURITY_DATA["offenses"].setdefault(g_key, {})
     SECURITY_DATA["offenses"][g_key][u_key] = SECURITY_DATA["offenses"][g_key].get(u_key, 0) + 1
     offense_num = SECURITY_DATA["offenses"][g_key][u_key]
+    incident_id = int(datetime.now(timezone.utc).timestamp() * 1000) % 10**18
 
     removable_roles = [
         r for r in executor.roles
@@ -479,10 +572,13 @@ async def handle_security_abuse(member: discord.Member, executor: discord.Member
     removed_mentions = "\n".join(f"• {r.mention}" for r in removable_roles) if removable_roles else "None"
 
     if removable_roles:
+        bot_ignore_role_change.add((guild.id, executor.id))
         try:
-            await executor.remove_roles(*removable_roles, reason=f"Unauthorized Voice Moderation (#{offense_num})")
+            await executor.remove_roles(*removable_roles, reason=f"Meklaba Security (#{offense_num})")
         except Exception:
             pass
+        await asyncio.sleep(1.2)
+        bot_ignore_role_change.discard((guild.id, executor.id))
 
     restore_at = datetime.now(timezone.utc) + timedelta(hours=84)
     if removed_ids:
@@ -501,14 +597,15 @@ async def handle_security_abuse(member: discord.Member, executor: discord.Member
     ch_text = f"{ic('lucide_volume_2')} {channel.mention}" if channel else "Unknown"
     now_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
     ret_str = f"in 3 days ({restore_at.strftime('%B %d, %Y at %I:%M %p')})"
+    reverted_roles_txt = f"\n**Reverted Roles:** {', '.join(r.mention for r in restored_roles)}" if restored_roles else ""
 
     embed = discord.Embed(
-        title=f"{ic('lucide_shield_alert')} Unauthorized Voice Moderation Detected",
+        title=f"{ic('lucide_shield_alert')} Unauthorized Moderation Detected",
         description=(
             "A verified permission abuse incident triggered an immediate security response.\n\n"
             f"**Executor**\n{executor.mention}\n`{executor.id}`\n\n"
             f"**Victim**\n{member.mention}\n`{member.id}`\n\n"
-            f"**Action**\n{action_label} (reverted)\n\n"
+            f"**Action**\n{action_label} (reverted){reverted_roles_txt}\n\n"
             f"**Voice Channel**\n{ch_text}\n\n"
             f"**Category**\n{cat_text}\n\n"
             f"**Time**\n{now_str}\n\n"
@@ -521,23 +618,24 @@ async def handle_security_abuse(member: discord.Member, executor: discord.Member
         timestamp=datetime.now(timezone.utc),
     )
     embed.set_author(name=executor.display_name, icon_url=executor.display_avatar.url)
-    embed.set_footer(text=f"Security Bot • Today at {datetime.now().strftime('%I:%M %p')}")
+    embed.set_footer(text=f"Meklaba • Today at {datetime.now().strftime('%I:%M %p')}")
 
     exec_av = await executor.display_avatar.read() if executor.display_avatar else None
     vic_av = await member.display_avatar.read() if member.display_avatar else None
-    summary_img = create_security_summary_card(
-        action_title="Member Muted" if "Mute" in action_label else "Member Disconnected",
+    card = create_security_summary_card(
+        action_title="Member Muted" if "Mute" in action_label else ("Roles Removed" if "Role" in action_label else "Member Disconnected"),
         exec_name=executor.display_name,
         exec_av=exec_av,
         victim_name=member.display_name,
         victim_av=vic_av,
-        room_name=channel.name if channel else "Unknown",
+        room_name=channel.name if channel else "Server Roles",
         offense_num=offense_num,
         roles_removed_count=len(removed_ids),
         in_room_count=len(channel.members) if channel else 0,
+        incident_id=incident_id,
     )
-    embed.set_image(url="attachment://security_summary.png")
-    await sec_ch.send(embed=embed, file=discord.File(summary_img, "security_summary.png"))
+    embed.set_image(url="attachment://incident.png")
+    await sec_ch.send(embed=embed, file=discord.File(card, "incident.png"))
 
 
 @tasks.loop(minutes=5)
@@ -557,18 +655,21 @@ async def check_role_restores():
                     roles = [guild.get_role(rid) for rid in item["role_ids"]]
                     roles = [r for r in roles if r and r < guild.me.top_role]
                     if roles:
+                        bot_ignore_role_change.add((guild.id, member.id))
                         try:
-                            await member.add_roles(*roles, reason="Security timer expired")
+                            await member.add_roles(*roles, reason="Meklaba timer expired")
                             restored_count = len(roles)
                         except Exception:
                             pass
+                        await asyncio.sleep(1.0)
+                        bot_ignore_role_change.discard((guild.id, member.id))
                 sec_ch = get_log_channel(guild, "security")
                 if sec_ch:
                     emb = discord.Embed(
                         title=f"{ic('lucide_user_cog')} Roles Restored",
                         description=(
                             f"{ic('lucide_users')} **Member:** <@{item['user_id']}>\n"
-                            f"{ic('lucide_shield_check')} **By:** Security timer\n"
+                            f"{ic('lucide_shield_check')} **By:** Meklaba timer\n"
                             f"**Roles:** {restored_count}"
                         ),
                         color=0x2B2D31,
@@ -594,24 +695,9 @@ class BanReasonSelect(Select):
         self.av_bytes = av_bytes
 
         options = [
-            discord.SelectOption(
-                label="الحاد",
-                description="سب الدين او الالحاد",
-                value="سب الدين او الالحاد",
-                emoji=BOT_EMOJIS.get("lucide_msg_off"),
-            ),
-            discord.SelectOption(
-                label="نشر",
-                description="نشر سيرفرات",
-                value="نشر سيرفرات",
-                emoji=BOT_EMOJIS.get("lucide_file_text"),
-            ),
-            discord.SelectOption(
-                label="اخرى",
-                description="سبب آخر مع صورة اثبات",
-                value="سبب آخر مع صورة اثبات",
-                emoji=BOT_EMOJIS.get("lucide_info"),
-            ),
+            discord.SelectOption(label="الحاد", description="سب الدين او الالحاد", value="سب الدين او الالحاد", emoji=BOT_EMOJIS.get("lucide_msg_off")),
+            discord.SelectOption(label="نشر", description="نشر سيرفرات", value="نشر سيرفرات", emoji=BOT_EMOJIS.get("lucide_file_text")),
+            discord.SelectOption(label="اخرى", description="سبب آخر مع صورة اثبات", value="سبب آخر مع صورة اثبات", emoji=BOT_EMOJIS.get("lucide_info")),
         ]
         super().__init__(placeholder="اختر السبب", min_values=1, max_values=1, options=options)
 
@@ -898,6 +984,7 @@ async def run_role(ctx, member: discord.Member | None, role: discord.Role | None
         return
 
     av_bytes = await member.display_avatar.read() if member.display_avatar else None
+    bot_ignore_role_change.add((ctx.guild.id, member.id))
     try:
         if remove_only or role in member.roles:
             await member.remove_roles(role, reason=f"By {ctx.author}")
@@ -911,6 +998,9 @@ async def run_role(ctx, member: discord.Member | None, role: discord.Role | None
     except Exception as e:
         card = create_status_card("failed", "FAILED", "Error", str(e))
         await ctx.reply(file=discord.File(card, "role_err.png"))
+    finally:
+        await asyncio.sleep(1.0)
+        bot_ignore_role_change.discard((ctx.guild.id, member.id))
 
 
 async def run_clear(ctx, amount_str: str | None):
@@ -1019,6 +1109,7 @@ async def run_media_role(ctx, member: discord.Member | None):
             return
 
     av_bytes = await target.display_avatar.read() if target.display_avatar else None
+    bot_ignore_role_change.add((ctx.guild.id, target.id))
     try:
         if role in target.roles:
             await target.remove_roles(role, reason=f"Toggled by {ctx.author}")
@@ -1030,6 +1121,9 @@ async def run_media_role(ctx, member: discord.Member | None):
     except Exception as e:
         card = create_status_card("failed", "FAILED", "Error", str(e))
         await ctx.reply(file=discord.File(card, "role_err2.png"))
+    finally:
+        await asyncio.sleep(1.0)
+        bot_ignore_role_change.discard((ctx.guild.id, target.id))
 
 
 async def run_profile(ctx, member: discord.Member | None):
@@ -1046,7 +1140,39 @@ async def run_profile(ctx, member: discord.Member | None):
 
 
 # =====================================================================
-# مستمع الحالات الصوتية (تتبع التفاعل + اللوقات + الحماية الأمنية)
+# مستمع سحب/تعديل الرتب (مكلبة الرتب)
+# =====================================================================
+@bot.event
+async def on_member_update(before: discord.Member, after: discord.Member):
+    if before.roles == after.roles:
+        return
+    if (after.guild.id, after.id) in bot_ignore_role_change:
+        return
+
+    removed_roles = [r for r in before.roles if r not in after.roles and not r.is_default() and not r.managed]
+    if not removed_roles:
+        return
+
+    executor = await find_audit_executor(after.guild, discord.AuditLogAction.member_role_update, after.id)
+    if not executor or executor.bot or executor.id == after.guild.owner_id or executor.guild_permissions.administrator:
+        return
+
+    restorable = [r for r in removed_roles if r < after.guild.me.top_role]
+    if restorable:
+        bot_ignore_role_change.add((after.guild.id, after.id))
+        try:
+            await after.add_roles(*restorable, reason="Meklaba: reverted unauthorized role removal")
+        except Exception:
+            pass
+        await asyncio.sleep(1.0)
+        bot_ignore_role_change.discard((after.guild.id, after.id))
+
+    room = after.voice.channel if after.voice else None
+    await handle_security_abuse(after, executor, "Role Removal", room, restored_roles=restorable)
+
+
+# =====================================================================
+# مستمع الحالات الصوتية (تتبع التفاعل + إيمبد وصورة + المكلبة)
 # =====================================================================
 @bot.event
 async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
@@ -1057,7 +1183,6 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
     key = (guild.id, member.id)
     now = asyncio.get_running_loop().time()
 
-    # 1. تتبع مدة الفويس للتفاعل
     if before.channel is None and after.channel is not None:
         voice_sessions[key] = now
         channel_start_times.setdefault(after.channel.id, now)
@@ -1070,118 +1195,108 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
 
     footer_str = f"System • {datetime.now().strftime('%B %d, %Y at %I:%M %p')}"
 
-    # 2. لوق السيرفر ميوت / أنميوت (Server Mute)
+    # 1. Server Mute / Unmute
     if before.mute != after.mute:
-        executor = await find_voice_audit_executor(guild, discord.AuditLogAction.member_update, member.id)
+        executor = await find_audit_executor(guild, discord.AuditLogAction.member_update, member.id)
         by_text = executor.mention if executor else member.mention
         by_name = executor.display_name if executor else member.display_name
         room = after.channel or before.channel
         ch = get_log_channel(guild, "mute")
+        members_snap = await collect_members_snapshot(room, member.id)
+        dur = format_duration_since(room.id) if room else "00:00"
 
         if after.mute:
             if ch:
+                card = await build_voice_section_image(room.name if room else "Room", "lucide_mic_off", f"Muted by {by_name}", dur, members_snap)
                 emb = discord.Embed(
                     title=f"{ic('lucide_mic_off')} Member Muted",
-                    description=(
-                        f"{ic('lucide_volume_2')} **Room:** {room.mention if room else 'Unknown'}\n"
-                        f"{ic('lucide_users')} **Member:** {member.mention}\n"
-                        f"{ic('lucide_shield_check')} **By:** {by_text}"
-                    ),
+                    description=f"{ic('lucide_volume_2')} **Room:** {room.mention if room else 'Unknown'}\n{ic('lucide_users')} **Member:** {member.mention}\n{ic('lucide_shield_check')} **By:** {by_text}",
                     color=0x2B2D31,
                 )
-                emb.add_field(
-                    name=f"{ic('lucide_volume_2')} {room.name if room else 'Room'} (`{format_duration_since(room.id) if room else '00:00'}`)",
-                    value=f"{ic('lucide_mic_off')} Muted by {by_name}\n{format_room_members(room)}",
-                    inline=False,
-                )
+                emb.set_image(url="attachment://voice_log.png")
                 emb.set_footer(text=footer_str)
-                await ch.send(embed=emb)
+                await ch.send(embed=emb, file=discord.File(card, "voice_log.png"))
 
-            # تفعيل الحماية الأمنية إذا كان المنفذ مشرفاً غير مصرح له
             if executor and executor.id != member.id:
                 try:
-                    await member.edit(mute=False, reason="Security: reverted unauthorized voice mute")
+                    await member.edit(mute=False, reason="Meklaba: reverted unauthorized voice mute")
                 except Exception:
                     pass
                 await handle_security_abuse(member, executor, "Voice Mute", room)
         else:
             if ch:
+                card = await build_voice_section_image(room.name if room else "Room", "lucide_mic", f"Unmuted by {by_name}", dur, members_snap)
                 emb = discord.Embed(
                     title=f"{ic('lucide_mic')} Member Unmuted",
-                    description=(
-                        f"{ic('lucide_volume_2')} **Room:** {room.mention if room else 'Unknown'}\n"
-                        f"{ic('lucide_users')} **Member:** {member.mention}\n"
-                        f"{ic('lucide_shield_check')} **By:** {by_text}"
-                    ),
+                    description=f"{ic('lucide_volume_2')} **Room:** {room.mention if room else 'Unknown'}\n{ic('lucide_users')} **Member:** {member.mention}\n{ic('lucide_shield_check')} **By:** {by_text}",
                     color=0x2B2D31,
                 )
-                emb.add_field(
-                    name=f"{ic('lucide_volume_2')} {room.name if room else 'Room'} (`{format_duration_since(room.id) if room else '00:00'}`)",
-                    value=f"{ic('lucide_mic')} Unmuted by {by_name}\n{format_room_members(room)}",
-                    inline=False,
-                )
+                emb.set_image(url="attachment://voice_log.png")
                 emb.set_footer(text=footer_str)
-                await ch.send(embed=emb)
+                await ch.send(embed=emb, file=discord.File(card, "voice_log.png"))
 
-    # 3. لوق السيرفر ديفن / أنديفن (Server Deafen)
+    # 2. Server Deafen / Undeafen
     if before.deaf != after.deaf:
-        executor = await find_voice_audit_executor(guild, discord.AuditLogAction.member_update, member.id)
+        executor = await find_audit_executor(guild, discord.AuditLogAction.member_update, member.id)
         by_text = executor.mention if executor else member.mention
         by_name = executor.display_name if executor else member.display_name
         room = after.channel or before.channel
         ch = get_log_channel(guild, "deafen")
+        members_snap = await collect_members_snapshot(room, member.id)
+        dur = format_duration_since(room.id) if room else "00:00"
 
         if after.deaf:
             if ch:
+                card = await build_voice_section_image(room.name if room else "Room", "lucide_headphone_off", f"Deafened by {by_name}", dur, members_snap)
                 emb = discord.Embed(
                     title=f"{ic('lucide_headphone_off')} Member Deafened",
-                    description=(
-                        f"{ic('lucide_volume_2')} **Room:** {room.mention if room else 'Unknown'}\n"
-                        f"{ic('lucide_users')} **Member:** {member.mention}\n"
-                        f"{ic('lucide_shield_check')} **By:** {by_text}"
-                    ),
+                    description=f"{ic('lucide_volume_2')} **Room:** {room.mention if room else 'Unknown'}\n{ic('lucide_users')} **Member:** {member.mention}\n{ic('lucide_shield_check')} **By:** {by_text}",
                     color=0x2B2D31,
                 )
-                emb.add_field(
-                    name=f"{ic('lucide_volume_2')} {room.name if room else 'Room'} (`{format_duration_since(room.id) if room else '00:00'}`)",
-                    value=f"{ic('lucide_headphone_off')} Deafened by {by_name}\n{format_room_members(room)}",
-                    inline=False,
-                )
+                emb.set_image(url="attachment://voice_log.png")
                 emb.set_footer(text=footer_str)
-                await ch.send(embed=emb)
+                await ch.send(embed=emb, file=discord.File(card, "voice_log.png"))
 
             if executor and executor.id != member.id:
                 try:
-                    await member.edit(deafen=False, reason="Security: reverted unauthorized voice deafen")
+                    await member.edit(deafen=False, reason="Meklaba: reverted unauthorized voice deafen")
                 except Exception:
                     pass
                 await handle_security_abuse(member, executor, "Voice Deafen", room)
         else:
             if ch:
+                card = await build_voice_section_image(room.name if room else "Room", "lucide_headphones", f"Undeafened by {by_name}", dur, members_snap)
                 emb = discord.Embed(
                     title=f"{ic('lucide_headphones')} Member Undeafened",
-                    description=(
-                        f"{ic('lucide_volume_2')} **Room:** {room.mention if room else 'Unknown'}\n"
-                        f"{ic('lucide_users')} **Member:** {member.mention}\n"
-                        f"{ic('lucide_shield_check')} **By:** {by_text}"
-                    ),
+                    description=f"{ic('lucide_volume_2')} **Room:** {room.mention if room else 'Unknown'}\n{ic('lucide_users')} **Member:** {member.mention}\n{ic('lucide_shield_check')} **By:** {by_text}",
                     color=0x2B2D31,
                 )
-                emb.add_field(
-                    name=f"{ic('lucide_volume_2')} {room.name if room else 'Room'} (`{format_duration_since(room.id) if room else '00:00'}`)",
-                    value=f"{ic('lucide_headphones')} Undeafened by {by_name}\n{format_room_members(room)}",
-                    inline=False,
-                )
+                emb.set_image(url="attachment://voice_log.png")
                 emb.set_footer(text=footer_str)
-                await ch.send(embed=emb)
+                await ch.send(embed=emb, file=discord.File(card, "voice_log.png"))
 
-    # 4. لوق نقل العضو (Member Moved)
+    # 3. Member Moved
     if before.channel is not None and after.channel is not None and before.channel.id != after.channel.id:
-        executor = await find_voice_audit_executor(guild, discord.AuditLogAction.member_move)
+        executor = await find_audit_executor(guild, discord.AuditLogAction.member_move)
         by_text = executor.mention if executor else member.mention
         by_name = executor.display_name if executor else member.display_name
         ch = get_log_channel(guild, "move")
         if ch:
+            from_snap = await collect_members_snapshot(before.channel)
+            to_snap = await collect_members_snapshot(after.channel, member.id)
+            card = await build_voice_section_image(
+                before.channel.name,
+                "lucide_log_out",
+                f"{member.display_name} left",
+                format_duration_since(before.channel.id),
+                from_snap,
+                extra_section={
+                    "title": after.channel.name,
+                    "duration": format_duration_since(after.channel.id),
+                    "subtitle": f"Moved by {by_name}",
+                    "members": to_snap,
+                },
+            )
             emb = discord.Embed(
                 title=f"{ic('lucide_move')} Member Moved",
                 description=(
@@ -1192,42 +1307,41 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
                 ),
                 color=0x2B2D31,
             )
-            emb.add_field(
-                name=f"FROM • {before.channel.name} (`{format_duration_since(before.channel.id)}`)",
-                value=f"{ic('lucide_log_out')} {member.display_name} left\n{format_room_members(before.channel)}",
-                inline=False,
-            )
-            emb.add_field(
-                name=f"TO • {after.channel.name}",
-                value=f"{ic('lucide_move')} Moved by {by_name}\n{format_room_members(after.channel)}",
-                inline=False,
-            )
+            emb.set_image(url="attachment://move_log.png")
             emb.set_footer(text=footer_str)
-            await ch.send(embed=emb)
+            await ch.send(embed=emb, file=discord.File(card, "move_log.png"))
 
-    # 5. لوق فصل العضو (Member Disconnected)
+    # 4. Member Disconnected
     if before.channel is not None and after.channel is None:
-        executor = await find_voice_audit_executor(guild, discord.AuditLogAction.member_disconnect)
-        if executor and executor.id != member.id:
-            ch = get_log_channel(guild, "disconnect")
-            if ch:
-                emb = discord.Embed(
-                    title=f"{ic('lucide_log_out')} Member Disconnected",
-                    description=(
-                        f"{ic('lucide_volume_2')} **Room:** {before.channel.mention}\n"
-                        f"{ic('lucide_users')} **Member:** {member.mention}\n"
-                        f"{ic('lucide_shield_check')} **By:** {executor.mention}"
-                    ),
-                    color=0x2B2D31,
-                )
-                emb.add_field(
-                    name=f"{ic('lucide_volume_2')} {before.channel.name} (`{format_duration_since(before.channel.id)}`)",
-                    value=f"{ic('lucide_log_out')} Disconnected by {executor.display_name}\n{format_room_members(before.channel)}",
-                    inline=False,
-                )
-                emb.set_footer(text=footer_str)
-                await ch.send(embed=emb)
+        executor = await find_audit_executor(guild, discord.AuditLogAction.member_disconnect, member.id)
+        is_self = (executor is None or executor.id == member.id)
+        by_text = member.mention if is_self else executor.mention
+        by_name = "Self" if is_self else executor.display_name
 
+        ch = get_log_channel(guild, "disconnect")
+        if ch and (not is_self or SELF_LOG_DISCONNECT):
+            snap = await collect_members_snapshot(before.channel)
+            card = await build_voice_section_image(
+                before.channel.name,
+                "lucide_log_out",
+                f"Disconnected by {by_name}",
+                format_duration_since(before.channel.id),
+                snap,
+            )
+            emb = discord.Embed(
+                title=f"{ic('lucide_log_out')} Member Disconnected",
+                description=(
+                    f"{ic('lucide_volume_2')} **Room:** {before.channel.mention}\n"
+                    f"{ic('lucide_users')} **Member:** {member.mention}\n"
+                    f"{ic('lucide_shield_check')} **By:** {by_text}"
+                ),
+                color=0x2B2D31,
+            )
+            emb.set_image(url="attachment://disconnect_log.png")
+            emb.set_footer(text=footer_str)
+            await ch.send(embed=emb, file=discord.File(card, "disconnect_log.png"))
+
+        if not is_self:
             await handle_security_abuse(member, executor, "Voice Disconnect", before.channel)
 
 
