@@ -3,10 +3,10 @@ import io
 import re
 import json
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from aiohttp import web
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 from discord.ui import Select, View
 from PIL import Image, ImageDraw, ImageFont
 import cairosvg
@@ -14,11 +14,21 @@ import arabic_reshaper
 from bidi.algorithm import get_display
 
 # =====================================================================
-# إعدادات البوت والملفات
+# إعدادات البوت الأساسية
 # =====================================================================
 PREFIX = "#"
 STATS_FILE = "stats_data.json"
+SECURITY_FILE = "security_data.json"
 MEDIA_ROLE_NAMES = ["صور", "Media", "Photos", "Images"]
+
+LOG_CHANNELS = {
+    "mute": "mute-logs",
+    "deafen": "deafen-logs",
+    "move": "move-logs",
+    "disconnect": "disconnect-logs",
+    "security": "log-mklba",
+    "mod": "mod-logs",
+}
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -28,43 +38,73 @@ intents.voice_states = True
 
 bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
 
+# =====================================================================
+# جميع أيقونات Lucide SVG (تُحول تلقائياً إلى PNG وتُرفع للبوت)
+# =====================================================================
 LUCIDE_SVGS = {
-    "lucide_info": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="Gray" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>',
-    "lucide_msg_off": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="Gray" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 19H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.7.7 0 0 1 2 21.286V5a2 2 0 0 1 1.184-1.826"/><path d="m2 2 20 20"/><path d="M8.656 3H20a2 2 0 0 1 2 2v11.344"/></svg>',
-    "lucide_file_text": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="Gray" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>',
+    "lucide_shield_check": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>',
+    "lucide_gavel": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m14 13-8.381 8.38a1 1 0 0 1-3.001-3l8.384-8.381"/><path d="m16 16 6-6"/><path d="m21.5 10.5-8-8"/><path d="m8 8 6-6"/><path d="m8.5 7.5 8 8"/></svg>',
+    "lucide_clock": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>',
+    "lucide_lock": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="16" r="1"/><rect x="3" y="10" width="18" height="12" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3"/></svg>',
+    "lucide_unlock": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="16" r="1"/><rect width="18" height="12" x="3" y="10" rx="2"/><path d="M7 10V7a5 5 0 0 1 9.33-2.5"/></svg>',
+    "lucide_trash": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
+    "lucide_volume_2": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.364 18.364a9 9 0 0 0 0-12.728"/></svg>',
+    "lucide_volume_x": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4.702a.7.7 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.7.7 0 0 0 11 19.298z"/><path d="m16.5 14.5 5-5"/><path d="m16.5 9.5 5 5"/></svg>',
+    "lucide_mic": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19v3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><rect x="9" y="2" width="6" height="13" rx="3"/></svg>',
+    "lucide_mic_off": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19v3"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M16.95 16.95A7 7 0 0 1 5 12v-2"/><path d="M18.89 13.23A7 7 0 0 0 19 12v-2"/><path d="m2 2 20 20"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/></svg>',
+    "lucide_headphones": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></svg>',
+    "lucide_headphone_off": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 14h-1.343"/><path d="M9.128 3.47A9 9 0 0 1 21 12v3.343"/><path d="m2 2 20 20"/><path d="M20.414 20.414A2 2 0 0 1 19 21h-1a2 2 0 0 1-2-2v-3"/><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 2.636-6.364"/></svg>',
+    "lucide_move": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/></svg>',
+    "lucide_log_out": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/></svg>',
+    "lucide_shield_alert": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#EF4444" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>',
+    "lucide_user_cog": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m14.305 19.53.923-.382"/><path d="m15.228 16.852-.923-.383"/><path d="m16.852 15.228-.383-.923"/><path d="m16.852 20.772-.383.924"/><path d="m19.148 15.228.383-.923"/><path d="m19.53 21.696-.382-.924"/><path d="M2 21a8 8 0 0 1 10.434-7.62"/><path d="m20.772 16.852.924-.383"/><path d="m20.772 19.148.924.383"/><circle cx="10" cy="8" r="5"/><circle cx="18" cy="18" r="3"/></svg>',
+    "lucide_users": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 21a6 6 0 0 0-12 0"/><path d="M22 17a6 6 0 0 0-6-6 4 4 0 1 0-3.2-6.4"/><circle cx="8" cy="11" r="4"/></svg>',
+    "lucide_folder": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>',
+    "lucide_calendar": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v3"/><path d="M16 2v3"/><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/></svg>',
+    "lucide_rotate_ccw": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>',
+    "lucide_info": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>',
+    "lucide_msg_off": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 19H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.7.7 0 0 1 2 21.286V5a2 2 0 0 1 1.184-1.826"/><path d="m2 2 20 20"/><path d="M8.656 3H20a2 2 0 0 1 2 2v11.344"/></svg>',
+    "lucide_file_text": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>',
 }
 
 BOT_EMOJIS = {}
 voice_sessions = {}
+channel_start_times = {}
+
+
+def ic(name: str) -> str:
+    """إرجاع نص الإيموجي المخصص من Lucide"""
+    e = BOT_EMOJIS.get(name)
+    return str(e) if e else "•"
 
 
 # =====================================================================
-# حفظ وقراءة إحصائيات التفاعل الحقيقية
+# إدارة ملفات JSON للإحصائيات والأمان
 # =====================================================================
-def load_stats() -> dict:
-    if os.path.exists(STATS_FILE):
+def load_json(path: str, default):
+    if os.path.exists(path):
         try:
-            with open(STATS_FILE, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
             pass
-    return {}
+    return default
 
 
-def save_stats(data: dict):
+def save_json(path: str, data):
     try:
-        with open(STATS_FILE, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e:
-        print(f"Stats save error: {e}")
+        print(f"JSON save error ({path}): {e}")
 
 
-STATS = load_stats()
+STATS = load_json(STATS_FILE, {})
+SECURITY_DATA = load_json(SECURITY_FILE, {"offenses": {}, "pending_restores": []})
 
 
 def get_user_stats(guild_id: int, user_id: int) -> dict:
-    g_key = str(guild_id)
-    u_key = str(user_id)
+    g_key, u_key = str(guild_id), str(user_id)
     STATS.setdefault(g_key, {})
     STATS[g_key].setdefault(u_key, {"chat": 0, "voice_seconds": 0})
     return STATS[g_key][u_key]
@@ -73,7 +113,7 @@ def get_user_stats(guild_id: int, user_id: int) -> dict:
 def add_chat_msg(guild_id: int, user_id: int):
     st = get_user_stats(guild_id, user_id)
     st["chat"] += 1
-    save_stats(STATS)
+    save_json(STATS_FILE, STATS)
 
 
 def add_voice_seconds(guild_id: int, user_id: int, seconds: int):
@@ -81,17 +121,24 @@ def add_voice_seconds(guild_id: int, user_id: int, seconds: int):
         return
     st = get_user_stats(guild_id, user_id)
     st["voice_seconds"] += seconds
-    save_stats(STATS)
+    save_json(STATS_FILE, STATS)
 
 
 # =====================================================================
-# تشكيل النصوص والخطوط وتحويل Lucide SVG إلى PNG
+# إصلاح انعكاس الكلام العربي في الصور (Pillow)
 # =====================================================================
 def shape_ar(text: str) -> str:
+    """معالجة النص العربي بشكل صحيح ومنع انعكاس الحروف والأسطر"""
     if not text:
         return ""
+    # تقسيم النص إذا كان يحتوي على بادئة إنجليزية مثل Reason:
+    if ":" in text and any("\u0600" <= ch <= "\u06FF" for ch in text):
+        prefix_part, rest = text.split(":", 1)
+        if not any("\u0600" <= ch <= "\u06FF" for ch in prefix_part):
+            shaped_rest = get_display(arabic_reshaper.reshape(rest.strip()), base_dir="R")
+            return f"{prefix_part}: {shaped_rest}"
     if any("\u0600" <= ch <= "\u06FF" for ch in text):
-        return get_display(arabic_reshaper.reshape(text))
+        return get_display(arabic_reshaper.reshape(text), base_dir="R")
     return text
 
 
@@ -119,12 +166,12 @@ async def setup_lucide_emojis():
         existing_map = {e.name: e for e in existing_emojis}
         for name, svg_data in LUCIDE_SVGS.items():
             png_bytes = cairosvg.svg2png(bytestring=svg_data.encode("utf-8"))
-            with open(f"{name}.png", "wb") as f:
-                f.write(png_bytes)
             if name in existing_map:
                 BOT_EMOJIS[name] = existing_map[name]
             else:
                 BOT_EMOJIS[name] = await bot.create_application_emoji(name=name, image=png_bytes)
+                await asyncio.sleep(0.3)
+        print(f"Synced {len(BOT_EMOJIS)} Lucide icons.")
     except Exception as e:
         print(f"Emoji sync note: {e}")
 
@@ -220,6 +267,72 @@ def create_status_card(status_type: str, badge_text: str, title: str, subtitle: 
     return out
 
 
+def create_security_summary_card(action_title: str, exec_name: str, exec_av, victim_name: str, victim_av, room_name: str, offense_num: int, roles_removed_count: int, in_room_count: int):
+    """بطاقة الملخص الأمني المرفقة أسفل إيمبد log-mklba المطابقة للصورة"""
+    width, height = 680, 250
+    img = Image.new("RGBA", (width, height), (24, 25, 28, 255))
+    draw = ImageDraw.Draw(img)
+
+    draw.rounded_rectangle([6, 6, width - 6, height - 6], radius=14, fill=(24, 25, 28, 255), outline=(45, 47, 52, 255), width=2)
+
+    f_xs = get_font(11)
+    f_sm = get_font(13)
+    f_md = get_font(18)
+
+    # الشريط العلوي
+    draw.ellipse([22, 22, 30, 30], fill=(235, 69, 75, 255))
+    draw.text((38, 26), "System Security", fill=(180, 182, 188, 255), font=f_xs, anchor="lm")
+    now_utc = datetime.now(timezone.utc).strftime("%b %d, %Y • %H:%M UTC")
+    draw.text((width - 22, 26), now_utc, fill=(140, 142, 148, 255), font=f_xs, anchor="rm")
+
+    draw.text((22, 54), action_title, fill=(255, 255, 255, 255), font=f_md, anchor="lm")
+
+    # صندوق المنفذ vs الضحية
+    draw.rounded_rectangle([20, 76, width - 20, 134], radius=10, fill=(32, 34, 38, 255))
+
+    def paste_round_av(av_bytes, x, y, size=40, border=(235, 69, 75, 255)):
+        draw.ellipse([x - 2, y - 2, x + size + 2, y + size + 2], outline=border, width=2)
+        if av_bytes:
+            try:
+                av = Image.open(io.BytesIO(av_bytes)).convert("RGBA").resize((size, size))
+                m = Image.new("L", (size, size), 0)
+                ImageDraw.Draw(m).ellipse([0, 0, size, size], fill=255)
+                img.paste(av, (x, y), m)
+            except Exception:
+                pass
+
+    paste_round_av(exec_av, 32, 85, 40, (235, 69, 75, 255))
+    draw.text((84, 96), shape_ar(exec_name), fill=(255, 255, 255, 255), font=f_sm, anchor="lm")
+    draw.text((84, 115), "Executor", fill=(235, 69, 75, 255), font=f_xs, anchor="lm")
+
+    # دائرة المنتصف
+    draw.ellipse([325, 92, 353, 120], fill=(55, 25, 28, 255), outline=(235, 69, 75, 255), width=2)
+
+    paste_round_av(victim_av, 375, 85, 40, (88, 101, 242, 255))
+    draw.text((427, 96), shape_ar(victim_name), fill=(255, 255, 255, 255), font=f_sm, anchor="lm")
+    draw.text((427, 115), "Victim", fill=(88, 101, 242, 255), font=f_xs, anchor="lm")
+
+    # تفاصيل الروم والمخالفة
+    draw.text((24, 150), "Room", fill=(135, 138, 144, 255), font=f_xs, anchor="lm")
+    draw.text((24, 168), shape_ar(room_name), fill=(255, 255, 255, 255), font=f_sm, anchor="lm")
+
+    draw.text((375, 150), "Offense", fill=(135, 138, 144, 255), font=f_xs, anchor="lm")
+    draw.text((375, 168), f"#{offense_num}", fill=(240, 178, 50, 255), font=f_sm, anchor="lm")
+
+    draw.text((24, 192), "Roles removed", fill=(135, 138, 144, 255), font=f_xs, anchor="lm")
+    draw.text((24, 210), str(roles_removed_count), fill=(255, 255, 255, 255), font=f_sm, anchor="lm")
+
+    draw.text((375, 192), "Roles return", fill=(135, 138, 144, 255), font=f_xs, anchor="lm")
+    draw.text((375, 210), "in 84h", fill=(255, 255, 255, 255), font=f_sm, anchor="lm")
+
+    draw.text((24, 234), f"In room • {in_room_count}", fill=(135, 138, 144, 255), font=f_xs, anchor="lm")
+
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    out.seek(0)
+    return out
+
+
 def create_profile_card(username: str, avatar_bytes, level: int, voice_minutes: int, chat_msgs: int, has_media_role: bool):
     width, height = 720, 240
     img = Image.new("RGBA", (width, height), (20, 20, 25, 255))
@@ -283,6 +396,195 @@ def create_profile_card(username: str, avatar_bytes, level: int, voice_minutes: 
 
 
 # =====================================================================
+# نظام اللوقات الصوتية والأمنية بالـ Embeds + Lucide Icons
+# =====================================================================
+def get_log_channel(guild: discord.Guild, key: str) -> discord.TextChannel | None:
+    target_name = LOG_CHANNELS[key]
+    return discord.utils.find(lambda c: isinstance(c, discord.TextChannel) and c.name == target_name, guild.channels)
+
+
+def format_room_members(channel: discord.VoiceChannel | discord.StageChannel | None) -> str:
+    if not channel or not channel.members:
+        return "No members in room"
+    lines = []
+    for m in channel.members[:15]:
+        badges = []
+        if m.voice:
+            if m.voice.mute or m.voice.self_mute:
+                badges.append(ic("lucide_mic_off"))
+            if m.voice.deaf or m.voice.self_deaf:
+                badges.append(ic("lucide_headphone_off"))
+        suffix = f" {' '.join(badges)}" if badges else ""
+        lines.append(f"• {m.display_name}{suffix}")
+    return "\n".join(lines)
+
+
+def format_duration_since(channel_id: int) -> str:
+    start = channel_start_times.get(channel_id)
+    if not start:
+        return "00:00"
+    secs = int(asyncio.get_running_loop().time() - start)
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+async def find_voice_audit_executor(guild: discord.Guild, action: discord.AuditLogAction, target_id: int | None = None):
+    await asyncio.sleep(0.6)
+    try:
+        async for entry in guild.audit_logs(limit=6, action=action):
+            if (datetime.now(timezone.utc) - entry.created_at).total_seconds() < 8:
+                if target_id is None or (entry.target and entry.target.id == target_id):
+                    return entry.user
+    except Exception:
+        pass
+    return None
+
+
+async def send_mod_log(guild: discord.Guild, title: str, icon_key: str, executor: discord.Member, target_text: str, details: str):
+    ch = get_log_channel(guild, "mod")
+    if not ch:
+        return
+    embed = discord.Embed(
+        title=f"{ic(icon_key)} {title}",
+        description=(
+            f"{ic('lucide_users')} **Target:** {target_text}\n"
+            f"{ic('lucide_shield_check')} **By:** {executor.mention}\n"
+            f"{ic('lucide_info')} **Details:** {details}"
+        ),
+        color=0x2B2D31,
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_footer(text=f"System • {datetime.now().strftime('%B %d, %Y at %I:%M %p')}")
+    await ch.send(embed=embed)
+
+
+async def handle_security_abuse(member: discord.Member, executor: discord.Member, action_label: str, channel: discord.VoiceChannel | discord.StageChannel | None):
+    """الحماية الأمنية المطابقة لـ log-mklba: إلغاء التعديل + سحب الرتب 84 ساعة"""
+    guild = member.guild
+    if executor.bot or executor.id == guild.owner_id or executor.guild_permissions.administrator:
+        return
+
+    sec_ch = get_log_channel(guild, "security")
+    g_key, u_key = str(guild.id), str(executor.id)
+    SECURITY_DATA["offenses"].setdefault(g_key, {})
+    SECURITY_DATA["offenses"][g_key][u_key] = SECURITY_DATA["offenses"][g_key].get(u_key, 0) + 1
+    offense_num = SECURITY_DATA["offenses"][g_key][u_key]
+
+    removable_roles = [
+        r for r in executor.roles
+        if not r.is_default() and not r.managed and r < guild.me.top_role
+    ]
+    removed_ids = [r.id for r in removable_roles]
+    removed_mentions = "\n".join(f"• {r.mention}" for r in removable_roles) if removable_roles else "None"
+
+    if removable_roles:
+        try:
+            await executor.remove_roles(*removable_roles, reason=f"Unauthorized Voice Moderation (#{offense_num})")
+        except Exception:
+            pass
+
+    restore_at = datetime.now(timezone.utc) + timedelta(hours=84)
+    if removed_ids:
+        SECURITY_DATA["pending_restores"].append({
+            "guild_id": guild.id,
+            "user_id": executor.id,
+            "role_ids": removed_ids,
+            "restore_at": restore_at.timestamp(),
+        })
+    save_json(SECURITY_FILE, SECURITY_DATA)
+
+    if not sec_ch:
+        return
+
+    cat_text = f"{channel.category.name} :\n`{channel.category.id}`" if (channel and channel.category) else "None"
+    ch_text = f"{ic('lucide_volume_2')} {channel.mention}" if channel else "Unknown"
+    now_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
+    ret_str = f"in 3 days ({restore_at.strftime('%B %d, %Y at %I:%M %p')})"
+
+    embed = discord.Embed(
+        title=f"{ic('lucide_shield_alert')} Unauthorized Voice Moderation Detected",
+        description=(
+            "A verified permission abuse incident triggered an immediate security response.\n\n"
+            f"**Executor**\n{executor.mention}\n`{executor.id}`\n\n"
+            f"**Victim**\n{member.mention}\n`{member.id}`\n\n"
+            f"**Action**\n{action_label} (reverted)\n\n"
+            f"**Voice Channel**\n{ch_text}\n\n"
+            f"**Category**\n{cat_text}\n\n"
+            f"**Time**\n{now_str}\n\n"
+            f"**Roles Removed**\n{removed_mentions}\n\n"
+            f"**Whitelisted Roles Kept**\nNone\n\n"
+            f"**Offense**\n#{offense_num} • duration ×7\n\n"
+            f"**Roles Return**\n{ret_str}"
+        ),
+        color=0xED4245,
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_author(name=executor.display_name, icon_url=executor.display_avatar.url)
+    embed.set_footer(text=f"Security Bot • Today at {datetime.now().strftime('%I:%M %p')}")
+
+    exec_av = await executor.display_avatar.read() if executor.display_avatar else None
+    vic_av = await member.display_avatar.read() if member.display_avatar else None
+    summary_img = create_security_summary_card(
+        action_title="Member Muted" if "Mute" in action_label else "Member Disconnected",
+        exec_name=executor.display_name,
+        exec_av=exec_av,
+        victim_name=member.display_name,
+        victim_av=vic_av,
+        room_name=channel.name if channel else "Unknown",
+        offense_num=offense_num,
+        roles_removed_count=len(removed_ids),
+        in_room_count=len(channel.members) if channel else 0,
+    )
+    embed.set_image(url="attachment://security_summary.png")
+    await sec_ch.send(embed=embed, file=discord.File(summary_img, "security_summary.png"))
+
+
+@tasks.loop(minutes=5)
+async def check_role_restores():
+    now_ts = datetime.now(timezone.utc).timestamp()
+    remaining = []
+    changed = False
+
+    for item in SECURITY_DATA.get("pending_restores", []):
+        if now_ts >= item["restore_at"]:
+            changed = True
+            guild = bot.get_guild(item["guild_id"])
+            if guild:
+                member = guild.get_member(item["user_id"])
+                restored_count = 0
+                if member:
+                    roles = [guild.get_role(rid) for rid in item["role_ids"]]
+                    roles = [r for r in roles if r and r < guild.me.top_role]
+                    if roles:
+                        try:
+                            await member.add_roles(*roles, reason="Security timer expired")
+                            restored_count = len(roles)
+                        except Exception:
+                            pass
+                sec_ch = get_log_channel(guild, "security")
+                if sec_ch:
+                    emb = discord.Embed(
+                        title=f"{ic('lucide_user_cog')} Roles Restored",
+                        description=(
+                            f"{ic('lucide_users')} **Member:** <@{item['user_id']}>\n"
+                            f"{ic('lucide_shield_check')} **By:** Security timer\n"
+                            f"**Roles:** {restored_count}"
+                        ),
+                        color=0x2B2D31,
+                        timestamp=datetime.now(timezone.utc),
+                    )
+                    emb.set_footer(text=f"System • {datetime.now().strftime('%B %d, %Y at %I:%M %p')}")
+                    await sec_ch.send(embed=emb)
+        else:
+            remaining.append(item)
+
+    if changed:
+        SECURITY_DATA["pending_restores"] = remaining
+        save_json(SECURITY_FILE, SECURITY_DATA)
+
+
+# =====================================================================
 # قائمة أسباب البان
 # =====================================================================
 class BanReasonSelect(Select):
@@ -323,6 +625,7 @@ class BanReasonSelect(Select):
             await self.target.ban(reason=f"{reason} | By: {self.author}")
             card = create_status_card("ban", "BANNED", "Banned", f"{self.target.display_name}\nReason: {reason}", self.av_bytes)
             await interaction.response.edit_message(attachments=[discord.File(card, "banned.png")], view=None)
+            await send_mod_log(interaction.guild, "Member Banned", "lucide_gavel", self.author, f"{self.target} (`{self.target.id}`)", reason)
         except Exception as e:
             card = create_status_card("failed", "FAILED", "Error", str(e))
             await interaction.response.edit_message(attachments=[discord.File(card, "ban_error.png")], view=None)
@@ -335,7 +638,7 @@ class BanReasonView(View):
 
 
 # =====================================================================
-# دوال مساعدة للبحث عن الرتب
+# دوال الأوامر (عربي + إنجليزي / ببادئة وبدون بادئة)
 # =====================================================================
 def resolve_role(guild: discord.Guild, message: discord.Message, query: str | None) -> discord.Role | None:
     if message.role_mentions:
@@ -350,18 +653,39 @@ def resolve_role(guild: discord.Guild, message: discord.Message, query: str | No
     return discord.utils.find(lambda r: r.name.lower() == q.lower(), guild.roles)
 
 
-# =====================================================================
-# دوال تنفيذ الأوامر (تُستدعى ببادئة وبدون بادئة)
-# =====================================================================
+async def run_setup_logs(ctx):
+    if not ctx.author.guild_permissions.manage_channels:
+        card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
+        await ctx.reply(file=discord.File(card, "failed_perm.png"))
+        return
+
+    guild = ctx.guild
+    category = discord.utils.get(guild.categories, name="System Logs")
+    if not category:
+        overwrites = {guild.default_role: discord.PermissionOverwrite(view_channel=False)}
+        category = await guild.create_category("System Logs", overwrites=overwrites)
+
+    created = []
+    for ch_name in LOG_CHANNELS.values():
+        existing = discord.utils.get(guild.text_channels, name=ch_name)
+        if not existing:
+            await guild.create_text_channel(ch_name, category=category)
+            created.append(f"#{ch_name}")
+
+    msg = f"Created: {', '.join(created)}" if created else "All log channels already exist"
+    card = create_status_card("unlocked", "LOGS READY", "Logs Configured", msg)
+    await ctx.reply(file=discord.File(card, "logs_setup.png"))
+
+
 async def run_help(ctx):
     p = PREFIX
     embed = discord.Embed(
-        title="قائمة الأوامر (عربي / إنجليزي)",
-        description=f"البادئة: `{p}` — كل الأوامر تشتغل ببادئة وبدون بادئة (ويشتغل `.help`).",
+        title=f"{ic('lucide_info')} قائمة الأوامر (عربي / إنجليزي)",
+        description=f"البادئة: `{p}` أو `.` — وتشتغل كلها **بدون بادئة** أيضاً.",
         color=0x2B2D31,
     )
     embed.add_field(
-        name="الحظر والطرد والفك",
+        name=f"{ic('lucide_gavel')} الحظر والطرد والفك",
         value=(
             f"• `{p}ban @user` / `برا @user` / `باند @user` — حظر بقائمة أسباب\n"
             f"• `{p}unban <ID/الاسم>` / `تعال` / `فك_باند` — فك الحظر\n"
@@ -371,7 +695,7 @@ async def run_help(ctx):
         inline=False,
     )
     embed.add_field(
-        name="الكتم وفك الكتم",
+        name=f"{ic('lucide_mic_off')} الكتم وفك الكتم",
         value=(
             f"• `{p}mute @user [10m]` / `ميوت @user [10m]` — كتم مؤقت\n"
             f"• `{p}unmute @user` / `تكلم @user` / `فك_ميوت @user` — فك الكتم"
@@ -379,21 +703,22 @@ async def run_help(ctx):
         inline=False,
     )
     embed.add_field(
-        name="الرتب والرومات",
+        name=f"{ic('lucide_user_cog')} الرتب والرومات",
         value=(
             f"• `{p}role @user @role` / `رول @user @role` — إعطاء/تبديل رتبة\n"
             f"• `{p}unrole @user @role` / `سحب_رول @user @role` — سحب رتبة\n"
+            f"• `{p}صور [@user]` / `media` — تبديل رتبة الصور\n"
             f"• `{p}lock` / `قفل` — قفل الروم\n"
             f"• `{p}unlock` / `فتح` — فتح الروم"
         ),
         inline=False,
     )
     embed.add_field(
-        name="المسح والإحصائيات",
+        name=f"{ic('lucide_trash')} المسح واللوقات والإحصائيات",
         value=(
-            f"• `{p}clear <عدد>` / `مسح <عدد>` — مسح عدد محدد من الرسائل\n"
+            f"• `{p}clear <عدد>` / `مسح <عدد>` — مسح عدد من الرسائل\n"
             f"• `{p}clearbot` / `امسحلي` — مسح جميع رسائل البوت في الروم\n"
-            f"• `{p}صور [@user]` / `media` — تبديل رتبة الصور\n"
+            f"• `{p}setuplogs` / `تفعيل_اللوقات` — إنشاء رومات اللوقات تلقائياً\n"
             f"• `{p}avatar [@user]` / `أفاتار` — صورة الحساب\n"
             f"• `{p}profile [@user]` / `احصائيات` — كرت التفاعل الحقيقي"
         ),
@@ -455,6 +780,7 @@ async def run_unban(ctx, query: str | None):
         await ctx.guild.unban(u, reason=f"Unbanned by {ctx.author}")
         card = create_status_card("unmuted", "UNBANNED", "Unbanned", f"{u.name} ({u.id})", av_bytes)
         await ctx.reply(file=discord.File(card, "unbanned.png"))
+        await send_mod_log(ctx.guild, "Member Unbanned", "lucide_rotate_ccw", ctx.author, f"{u} (`{u.id}`)", "Unbanned")
     except Exception as e:
         card = create_status_card("failed", "FAILED", "Error", str(e))
         await ctx.reply(file=discord.File(card, "unban_err.png"))
@@ -479,6 +805,7 @@ async def run_kick(ctx, member: discord.Member | None, reason: str = "Kicked"):
         await member.kick(reason=f"{reason} | By: {ctx.author}")
         card = create_status_card("kick", "KICKED", "Kicked", f"{member.display_name}", av_bytes)
         await ctx.reply(file=discord.File(card, "kicked.png"))
+        await send_mod_log(ctx.guild, "Member Kicked", "lucide_log_out", ctx.author, f"{member} (`{member.id}`)", reason)
     except Exception as e:
         card = create_status_card("failed", "FAILED", "Error", str(e))
         await ctx.reply(file=discord.File(card, "kick_err.png"))
@@ -524,6 +851,7 @@ async def run_mute(ctx, member: discord.Member | None, duration: str | None):
         await member.timeout(timedelta(minutes=minutes), reason=f"Muted by {ctx.author}")
         card = create_status_card("muted", "MUTED", "Muted", f"{member.display_name}\nDuration {minutes}m", av_bytes)
         await ctx.reply(file=discord.File(card, "muted.png"))
+        await send_mod_log(ctx.guild, "Member Muted", "lucide_mic_off", ctx.author, member.mention, f"Duration: {minutes}m")
     except Exception as e:
         card = create_status_card("failed", "FAILED", "Error", str(e))
         await ctx.reply(file=discord.File(card, "error_mute.png"))
@@ -548,6 +876,7 @@ async def run_unmute(ctx, member: discord.Member | None):
         await member.timeout(None, reason=f"Unmuted by {ctx.author}")
         card = create_status_card("unmuted", "UNMUTED", "Unmuted", f"{member.display_name}", av_bytes)
         await ctx.reply(file=discord.File(card, "unmuted.png"))
+        await send_mod_log(ctx.guild, "Member Unmuted", "lucide_mic", ctx.author, member.mention, "Timeout removed")
     except Exception as e:
         card = create_status_card("failed", "FAILED", "Error", str(e))
         await ctx.reply(file=discord.File(card, "error_unmute.png"))
@@ -573,9 +902,11 @@ async def run_role(ctx, member: discord.Member | None, role: discord.Role | None
         if remove_only or role in member.roles:
             await member.remove_roles(role, reason=f"By {ctx.author}")
             card = create_status_card("role_remove", "ROLE REMOVED", "Removed Role", f"{member.display_name} - {role.name}", av_bytes)
+            await send_mod_log(ctx.guild, "Role Removed", "lucide_user_cog", ctx.author, member.mention, f"Removed {role.mention}")
         else:
             await member.add_roles(role, reason=f"By {ctx.author}")
             card = create_status_card("role_add", "ROLE ADDED", "Added Role", f"{member.display_name} - {role.name}", av_bytes)
+            await send_mod_log(ctx.guild, "Role Added", "lucide_user_cog", ctx.author, member.mention, f"Added {role.mention}")
         await ctx.reply(file=discord.File(card, "role_result.png"))
     except Exception as e:
         card = create_status_card("failed", "FAILED", "Error", str(e))
@@ -597,6 +928,7 @@ async def run_clear(ctx, amount_str: str | None):
         deleted = await ctx.channel.purge(limit=amount + 1)
         count = max(0, len(deleted) - 1)
         card = create_status_card("clear", "CLEARED", "Messages Cleared", f"Deleted {count} messages")
+        await send_mod_log(ctx.guild, "Messages Cleared", "lucide_trash", ctx.author, ctx.channel.mention, f"Deleted {count} messages")
         msg = await ctx.channel.send(file=discord.File(card, "cleared.png"))
         await asyncio.sleep(5)
         try:
@@ -625,6 +957,7 @@ async def run_clear_bot(ctx):
                 except Exception:
                     pass
         card = create_status_card("clear", "BOT CLEARED", "Bot Messages Deleted", f"Deleted {deleted_count} messages")
+        await send_mod_log(ctx.guild, "Bot Messages Cleared", "lucide_trash", ctx.author, ctx.channel.mention, f"Deleted {deleted_count} bot messages")
         reply = await ctx.channel.send(file=discord.File(card, "clearbot.png"))
         await asyncio.sleep(5)
         try:
@@ -646,6 +979,7 @@ async def run_lock(ctx):
     await ctx.channel.set_permissions(ctx.guild.default_role, overwrite=overwrite)
     card = create_status_card("locked", "LOCKED", "Channel locked", "Members can not send messages here")
     await ctx.reply(file=discord.File(card, "locked.png"))
+    await send_mod_log(ctx.guild, "Channel Locked", "lucide_lock", ctx.author, ctx.channel.mention, "Send messages disabled")
 
 
 async def run_unlock(ctx):
@@ -658,6 +992,7 @@ async def run_unlock(ctx):
     await ctx.channel.set_permissions(ctx.guild.default_role, overwrite=overwrite)
     card = create_status_card("unlocked", "UNLOCKED", "Channel unlocked", "Members can send messages again")
     await ctx.reply(file=discord.File(card, "unlocked.png"))
+    await send_mod_log(ctx.guild, "Channel Unlocked", "lucide_unlock", ctx.author, ctx.channel.mention, "Send messages enabled")
 
 
 async def run_avatar(ctx, member: discord.Member | None):
@@ -711,26 +1046,199 @@ async def run_profile(ctx, member: discord.Member | None):
 
 
 # =====================================================================
-# تتبع التفاعل الصوتي والكتابي + دعم البادئة وبدونها
+# مستمع الحالات الصوتية (تتبع التفاعل + اللوقات + الحماية الأمنية)
 # =====================================================================
 @bot.event
 async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
     if member.bot:
         return
-    key = (member.guild.id, member.id)
+
+    guild = member.guild
+    key = (guild.id, member.id)
     now = asyncio.get_running_loop().time()
 
+    # 1. تتبع مدة الفويس للتفاعل
     if before.channel is None and after.channel is not None:
         voice_sessions[key] = now
+        channel_start_times.setdefault(after.channel.id, now)
     elif before.channel is not None and after.channel is None:
         start = voice_sessions.pop(key, None)
         if start:
-            add_voice_seconds(member.guild.id, member.id, int(now - start))
+            add_voice_seconds(guild.id, member.id, int(now - start))
+        if len(before.channel.members) == 0:
+            channel_start_times.pop(before.channel.id, None)
+
+    footer_str = f"System • {datetime.now().strftime('%B %d, %Y at %I:%M %p')}"
+
+    # 2. لوق السيرفر ميوت / أنميوت (Server Mute)
+    if before.mute != after.mute:
+        executor = await find_voice_audit_executor(guild, discord.AuditLogAction.member_update, member.id)
+        by_text = executor.mention if executor else member.mention
+        by_name = executor.display_name if executor else member.display_name
+        room = after.channel or before.channel
+        ch = get_log_channel(guild, "mute")
+
+        if after.mute:
+            if ch:
+                emb = discord.Embed(
+                    title=f"{ic('lucide_mic_off')} Member Muted",
+                    description=(
+                        f"{ic('lucide_volume_2')} **Room:** {room.mention if room else 'Unknown'}\n"
+                        f"{ic('lucide_users')} **Member:** {member.mention}\n"
+                        f"{ic('lucide_shield_check')} **By:** {by_text}"
+                    ),
+                    color=0x2B2D31,
+                )
+                emb.add_field(
+                    name=f"{ic('lucide_volume_2')} {room.name if room else 'Room'} (`{format_duration_since(room.id) if room else '00:00'}`)",
+                    value=f"{ic('lucide_mic_off')} Muted by {by_name}\n{format_room_members(room)}",
+                    inline=False,
+                )
+                emb.set_footer(text=footer_str)
+                await ch.send(embed=emb)
+
+            # تفعيل الحماية الأمنية إذا كان المنفذ مشرفاً غير مصرح له
+            if executor and executor.id != member.id:
+                try:
+                    await member.edit(mute=False, reason="Security: reverted unauthorized voice mute")
+                except Exception:
+                    pass
+                await handle_security_abuse(member, executor, "Voice Mute", room)
+        else:
+            if ch:
+                emb = discord.Embed(
+                    title=f"{ic('lucide_mic')} Member Unmuted",
+                    description=(
+                        f"{ic('lucide_volume_2')} **Room:** {room.mention if room else 'Unknown'}\n"
+                        f"{ic('lucide_users')} **Member:** {member.mention}\n"
+                        f"{ic('lucide_shield_check')} **By:** {by_text}"
+                    ),
+                    color=0x2B2D31,
+                )
+                emb.add_field(
+                    name=f"{ic('lucide_volume_2')} {room.name if room else 'Room'} (`{format_duration_since(room.id) if room else '00:00'}`)",
+                    value=f"{ic('lucide_mic')} Unmuted by {by_name}\n{format_room_members(room)}",
+                    inline=False,
+                )
+                emb.set_footer(text=footer_str)
+                await ch.send(embed=emb)
+
+    # 3. لوق السيرفر ديفن / أنديفن (Server Deafen)
+    if before.deaf != after.deaf:
+        executor = await find_voice_audit_executor(guild, discord.AuditLogAction.member_update, member.id)
+        by_text = executor.mention if executor else member.mention
+        by_name = executor.display_name if executor else member.display_name
+        room = after.channel or before.channel
+        ch = get_log_channel(guild, "deafen")
+
+        if after.deaf:
+            if ch:
+                emb = discord.Embed(
+                    title=f"{ic('lucide_headphone_off')} Member Deafened",
+                    description=(
+                        f"{ic('lucide_volume_2')} **Room:** {room.mention if room else 'Unknown'}\n"
+                        f"{ic('lucide_users')} **Member:** {member.mention}\n"
+                        f"{ic('lucide_shield_check')} **By:** {by_text}"
+                    ),
+                    color=0x2B2D31,
+                )
+                emb.add_field(
+                    name=f"{ic('lucide_volume_2')} {room.name if room else 'Room'} (`{format_duration_since(room.id) if room else '00:00'}`)",
+                    value=f"{ic('lucide_headphone_off')} Deafened by {by_name}\n{format_room_members(room)}",
+                    inline=False,
+                )
+                emb.set_footer(text=footer_str)
+                await ch.send(embed=emb)
+
+            if executor and executor.id != member.id:
+                try:
+                    await member.edit(deafen=False, reason="Security: reverted unauthorized voice deafen")
+                except Exception:
+                    pass
+                await handle_security_abuse(member, executor, "Voice Deafen", room)
+        else:
+            if ch:
+                emb = discord.Embed(
+                    title=f"{ic('lucide_headphones')} Member Undeafened",
+                    description=(
+                        f"{ic('lucide_volume_2')} **Room:** {room.mention if room else 'Unknown'}\n"
+                        f"{ic('lucide_users')} **Member:** {member.mention}\n"
+                        f"{ic('lucide_shield_check')} **By:** {by_text}"
+                    ),
+                    color=0x2B2D31,
+                )
+                emb.add_field(
+                    name=f"{ic('lucide_volume_2')} {room.name if room else 'Room'} (`{format_duration_since(room.id) if room else '00:00'}`)",
+                    value=f"{ic('lucide_headphones')} Undeafened by {by_name}\n{format_room_members(room)}",
+                    inline=False,
+                )
+                emb.set_footer(text=footer_str)
+                await ch.send(embed=emb)
+
+    # 4. لوق نقل العضو (Member Moved)
+    if before.channel is not None and after.channel is not None and before.channel.id != after.channel.id:
+        executor = await find_voice_audit_executor(guild, discord.AuditLogAction.member_move)
+        by_text = executor.mention if executor else member.mention
+        by_name = executor.display_name if executor else member.display_name
+        ch = get_log_channel(guild, "move")
+        if ch:
+            emb = discord.Embed(
+                title=f"{ic('lucide_move')} Member Moved",
+                description=(
+                    f"{ic('lucide_users')} **Member:** {member.mention}\n"
+                    f"{ic('lucide_log_out')} **From:** {before.channel.mention}\n"
+                    f"{ic('lucide_volume_2')} **To:** {after.channel.mention}\n"
+                    f"{ic('lucide_shield_check')} **By:** {by_text}"
+                ),
+                color=0x2B2D31,
+            )
+            emb.add_field(
+                name=f"FROM • {before.channel.name} (`{format_duration_since(before.channel.id)}`)",
+                value=f"{ic('lucide_log_out')} {member.display_name} left\n{format_room_members(before.channel)}",
+                inline=False,
+            )
+            emb.add_field(
+                name=f"TO • {after.channel.name}",
+                value=f"{ic('lucide_move')} Moved by {by_name}\n{format_room_members(after.channel)}",
+                inline=False,
+            )
+            emb.set_footer(text=footer_str)
+            await ch.send(embed=emb)
+
+    # 5. لوق فصل العضو (Member Disconnected)
+    if before.channel is not None and after.channel is None:
+        executor = await find_voice_audit_executor(guild, discord.AuditLogAction.member_disconnect)
+        if executor and executor.id != member.id:
+            ch = get_log_channel(guild, "disconnect")
+            if ch:
+                emb = discord.Embed(
+                    title=f"{ic('lucide_log_out')} Member Disconnected",
+                    description=(
+                        f"{ic('lucide_volume_2')} **Room:** {before.channel.mention}\n"
+                        f"{ic('lucide_users')} **Member:** {member.mention}\n"
+                        f"{ic('lucide_shield_check')} **By:** {executor.mention}"
+                    ),
+                    color=0x2B2D31,
+                )
+                emb.add_field(
+                    name=f"{ic('lucide_volume_2')} {before.channel.name} (`{format_duration_since(before.channel.id)}`)",
+                    value=f"{ic('lucide_log_out')} Disconnected by {executor.display_name}\n{format_room_members(before.channel)}",
+                    inline=False,
+                )
+                emb.set_footer(text=footer_str)
+                await ch.send(embed=emb)
+
+            await handle_security_abuse(member, executor, "Voice Disconnect", before.channel)
 
 
+# =====================================================================
+# التشغيل ومعالجة الرسائل (عربي + إنجليزي / ببادئة وبدون بادئة)
+# =====================================================================
 @bot.event
 async def on_ready():
     await setup_lucide_emojis()
+    if not check_role_restores.is_running():
+        check_role_restores.start()
     print(f"Bot ready: {bot.user}")
 
 
@@ -758,6 +1266,9 @@ async def on_message(message: discord.Message):
 
     if cmd in ("help", "هيلب", "الاوامر", "الأوامر"):
         await run_help(ctx)
+        return
+    if cmd in ("setuplogs", "تفعيل_اللوقات", "اللوقات", "لوقات"):
+        await run_setup_logs(ctx)
         return
     if cmd in ("ban", "برا", "باند", "حظر"):
         await run_ban(ctx, mention)
