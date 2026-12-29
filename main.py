@@ -140,7 +140,7 @@ def draw_vector_icon(draw: ImageDraw.Draw, icon_type: str, cx: int, cy: int):
         s = 12
         draw.line([(cx - s, cy - s), (cx + s, cy + s)], fill=color, width=w)
         draw.line([(cx + s, cy - s), (cx - s, cy + s)], fill=color, width=w)
-    elif icon_type == "ban":
+    elif icon_type in ("ban", "kick"):
         r = 15
         draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=color, width=w)
         draw.line([(cx - 10, cy - 10), (cx + 10, cy + 10)], fill=color, width=w)
@@ -152,7 +152,7 @@ def draw_vector_icon(draw: ImageDraw.Draw, icon_type: str, cx: int, cy: int):
         )
         draw.line([(cx + 6, cy - 5), (cx + 14, cy + 5)], fill=color, width=2)
         draw.line([(cx + 14, cy - 5), (cx + 6, cy + 5)], fill=color, width=2)
-    elif icon_type == "unmuted":
+    elif icon_type in ("unmuted", "role_add", "clear"):
         draw.polygon(
             [(cx - 14, cy - 5), (cx - 7, cy - 5), (cx + 1, cy - 12),
              (cx + 1, cy + 12), (cx - 7, cy + 5), (cx - 14, cy + 5)],
@@ -160,7 +160,7 @@ def draw_vector_icon(draw: ImageDraw.Draw, icon_type: str, cx: int, cy: int):
         )
         draw.arc([cx + 2, cy - 7, cx + 10, cy + 7], start=-60, end=60, fill=color, width=2)
         draw.arc([cx + 5, cy - 11, cx + 16, cy + 11], start=-60, end=60, fill=color, width=2)
-    elif icon_type == "locked":
+    elif icon_type in ("locked", "role_remove"):
         draw.rounded_rectangle([cx - 11, cy - 2, cx + 11, cy + 13], radius=3, outline=color, width=2)
         draw.arc([cx - 7, cy - 13, cx + 7, cy + 2], start=180, end=360, fill=color, width=2)
         draw.ellipse([cx - 2, cy + 3, cx + 2, cy + 7], fill=color)
@@ -176,12 +176,16 @@ def create_status_card(status_type: str, badge_text: str, title: str, subtitle: 
     draw = ImageDraw.Draw(img)
 
     themes = {
-        "failed":   ((32, 16, 18, 255), (219, 53, 62, 255), (139, 23, 30, 255)),
-        "ban":      ((32, 16, 18, 255), (219, 53, 62, 255), (139, 23, 30, 255)),
-        "muted":    ((32, 16, 18, 255), (219, 53, 62, 255), (139, 23, 30, 255)),
-        "unmuted":  ((13, 30, 24, 255), (40, 199, 133, 255), (16, 124, 76, 255)),
-        "locked":   ((35, 30, 15, 255), (222, 163, 40, 255), (145, 95, 12, 255)),
-        "unlocked": ((13, 30, 24, 255), (40, 199, 133, 255), (16, 124, 76, 255)),
+        "failed":      ((32, 16, 18, 255), (219, 53, 62, 255), (139, 23, 30, 255)),
+        "ban":         ((32, 16, 18, 255), (219, 53, 62, 255), (139, 23, 30, 255)),
+        "kick":        ((35, 24, 15, 255), (235, 110, 45, 255), (150, 62, 20, 255)),
+        "muted":       ((32, 16, 18, 255), (219, 53, 62, 255), (139, 23, 30, 255)),
+        "unmuted":     ((13, 30, 24, 255), (40, 199, 133, 255), (16, 124, 76, 255)),
+        "role_add":    ((13, 30, 24, 255), (40, 199, 133, 255), (16, 124, 76, 255)),
+        "role_remove": ((35, 30, 15, 255), (222, 163, 40, 255), (145, 95, 12, 255)),
+        "clear":       ((18, 24, 38, 255), (88, 101, 242, 255), (45, 56, 150, 255)),
+        "locked":      ((35, 30, 15, 255), (222, 163, 40, 255), (145, 95, 12, 255)),
+        "unlocked":    ((13, 30, 24, 255), (40, 199, 133, 255), (16, 124, 76, 255)),
     }
     bg_color, border_color, icon_bg = themes.get(status_type, themes["failed"])
 
@@ -331,45 +335,67 @@ class BanReasonView(View):
 
 
 # =====================================================================
+# دوال مساعدة للبحث عن الرتب
+# =====================================================================
+def resolve_role(guild: discord.Guild, message: discord.Message, query: str | None) -> discord.Role | None:
+    if message.role_mentions:
+        return message.role_mentions[0]
+    if not query:
+        return None
+    q = query.strip().lstrip("<@&").rstrip(">")
+    if q.isdigit():
+        r = guild.get_role(int(q))
+        if r:
+            return r
+    return discord.utils.find(lambda r: r.name.lower() == q.lower(), guild.roles)
+
+
+# =====================================================================
 # دوال تنفيذ الأوامر (تُستدعى ببادئة وبدون بادئة)
 # =====================================================================
 async def run_help(ctx):
     p = PREFIX
     embed = discord.Embed(
         title="قائمة الأوامر (عربي / إنجليزي)",
-        description=f"البادئة الافتراضية: `{p}` — أغلب الأوامر تشتغل **ببادئة وبدون بادئة**. كما يدعم `.help`.",
+        description=f"البادئة: `{p}` — كل الأوامر تشتغل ببادئة وبدون بادئة (ويشتغل `.help`).",
         color=0x2B2D31,
     )
     embed.add_field(
-        name="الحظر وفك الحظر",
+        name="الحظر والطرد والفك",
         value=(
-            f"• `{p}ban @user` / `برا @user` / `باند @user` — فتح قائمة أسباب الحظر\n"
-            f"• `{p}unban <ID/الاسم>` / `تعال <ID/الاسم>` / `فك_باند` / `فك_حظر` — فك الحظر"
+            f"• `{p}ban @user` / `برا @user` / `باند @user` — حظر بقائمة أسباب\n"
+            f"• `{p}unban <ID/الاسم>` / `تعال` / `فك_باند` — فك الحظر\n"
+            f"• `{p}kick @user` / `طرد @user` — طرد عضو\n"
+            f"• `{p}invite` / `دعوة` — رابط دعوة لإعادة الدخول"
         ),
         inline=False,
     )
     embed.add_field(
         name="الكتم وفك الكتم",
         value=(
-            f"• `{p}mute @user [10m]` / `ميوت @user [10m]` / `كتم @user [10m]` — كتم مؤقت\n"
-            f"• `{p}unmute @user` / `تكلم @user` / `فك_ميوت @user` / `فك_كتم @user` — فك الكتم"
+            f"• `{p}mute @user [10m]` / `ميوت @user [10m]` — كتم مؤقت\n"
+            f"• `{p}unmute @user` / `تكلم @user` / `فك_ميوت @user` — فك الكتم"
         ),
         inline=False,
     )
     embed.add_field(
-        name="الرومات",
+        name="الرتب والرومات",
         value=(
-            f"• `{p}lock` / `{p}قفل` / `قفل` — قفل الروم\n"
-            f"• `{p}unlock` / `{p}فتح` / `فتح` — فتح الروم"
+            f"• `{p}role @user @role` / `رول @user @role` — إعطاء/تبديل رتبة\n"
+            f"• `{p}unrole @user @role` / `سحب_رول @user @role` — سحب رتبة\n"
+            f"• `{p}lock` / `قفل` — قفل الروم\n"
+            f"• `{p}unlock` / `فتح` — فتح الروم"
         ),
         inline=False,
     )
     embed.add_field(
-        name="الرتب والإحصائيات",
+        name="المسح والإحصائيات",
         value=(
-            f"• `{p}صور [@user]` / `صور [@user]` / `media` — تبديل رتبة الصور\n"
-            f"• `{p}avatar [@user]` / `avatar` / `أفاتار` — عرض صورة الحساب\n"
-            f"• `{p}profile [@user]` / `احصائيات` / `إحصائيات` — كرت التفاعل الحقيقي"
+            f"• `{p}clear <عدد>` / `مسح <عدد>` — مسح عدد محدد من الرسائل\n"
+            f"• `{p}clearbot` / `امسحلي` — مسح جميع رسائل البوت في الروم\n"
+            f"• `{p}صور [@user]` / `media` — تبديل رتبة الصور\n"
+            f"• `{p}avatar [@user]` / `أفاتار` — صورة الحساب\n"
+            f"• `{p}profile [@user]` / `احصائيات` — كرت التفاعل الحقيقي"
         ),
         inline=False,
     )
@@ -378,7 +404,7 @@ async def run_help(ctx):
 
 async def run_ban(ctx, member: discord.Member | None):
     if not member:
-        card = create_status_card("failed", "FAILED", "Usage", "#ban @user or برا @user or باند @user")
+        card = create_status_card("failed", "FAILED", "Usage", "#ban @user or برا @user")
         await ctx.reply(file=discord.File(card, "usage_ban.png"))
         return
     if not ctx.author.guild_permissions.ban_members:
@@ -432,6 +458,44 @@ async def run_unban(ctx, query: str | None):
     except Exception as e:
         card = create_status_card("failed", "FAILED", "Error", str(e))
         await ctx.reply(file=discord.File(card, "unban_err.png"))
+
+
+async def run_kick(ctx, member: discord.Member | None, reason: str = "Kicked"):
+    if not member:
+        card = create_status_card("failed", "FAILED", "Usage: #kick @user", "Example: طرد @user")
+        await ctx.reply(file=discord.File(card, "usage_kick.png"))
+        return
+    if not ctx.author.guild_permissions.kick_members:
+        card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
+        await ctx.reply(file=discord.File(card, "failed_perm.png"))
+        return
+    if member.top_role >= ctx.author.top_role and ctx.author.id != ctx.guild.owner_id:
+        card = create_status_card("failed", "FAILED", "You can not use this on a", "member higher than you")
+        await ctx.reply(file=discord.File(card, "failed_hierarchy.png"))
+        return
+
+    av_bytes = await member.display_avatar.read() if member.display_avatar else None
+    try:
+        await member.kick(reason=f"{reason} | By: {ctx.author}")
+        card = create_status_card("kick", "KICKED", "Kicked", f"{member.display_name}", av_bytes)
+        await ctx.reply(file=discord.File(card, "kicked.png"))
+    except Exception as e:
+        card = create_status_card("failed", "FAILED", "Error", str(e))
+        await ctx.reply(file=discord.File(card, "kick_err.png"))
+
+
+async def run_invite(ctx):
+    if not ctx.author.guild_permissions.create_instant_invite:
+        card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
+        await ctx.reply(file=discord.File(card, "failed_perm.png"))
+        return
+    try:
+        inv = await ctx.channel.create_invite(max_uses=1, unique=True, reason=f"Requested by {ctx.author}")
+        card = create_status_card("unlocked", "INVITE", "Invite Created", f"Single-use invite for {ctx.channel.name}")
+        await ctx.reply(content=str(inv.url), file=discord.File(card, "invite.png"))
+    except Exception as e:
+        card = create_status_card("failed", "FAILED", "Error", str(e))
+        await ctx.reply(file=discord.File(card, "invite_err.png"))
 
 
 async def run_mute(ctx, member: discord.Member | None, duration: str | None):
@@ -489,6 +553,89 @@ async def run_unmute(ctx, member: discord.Member | None):
         await ctx.reply(file=discord.File(card, "error_unmute.png"))
 
 
+async def run_role(ctx, member: discord.Member | None, role: discord.Role | None, remove_only: bool = False):
+    if not member or not role:
+        usage = "Usage: #unrole @user @role" if remove_only else "Usage: #role @user @role"
+        card = create_status_card("failed", "FAILED", usage, "Mention member and role")
+        await ctx.reply(file=discord.File(card, "usage_role.png"))
+        return
+    if not ctx.author.guild_permissions.manage_roles:
+        card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
+        await ctx.reply(file=discord.File(card, "failed_perm.png"))
+        return
+    if role >= ctx.guild.me.top_role:
+        card = create_status_card("failed", "FAILED", "Role Hierarchy", "Role is higher than bot role")
+        await ctx.reply(file=discord.File(card, "role_hier.png"))
+        return
+
+    av_bytes = await member.display_avatar.read() if member.display_avatar else None
+    try:
+        if remove_only or role in member.roles:
+            await member.remove_roles(role, reason=f"By {ctx.author}")
+            card = create_status_card("role_remove", "ROLE REMOVED", "Removed Role", f"{member.display_name} - {role.name}", av_bytes)
+        else:
+            await member.add_roles(role, reason=f"By {ctx.author}")
+            card = create_status_card("role_add", "ROLE ADDED", "Added Role", f"{member.display_name} - {role.name}", av_bytes)
+        await ctx.reply(file=discord.File(card, "role_result.png"))
+    except Exception as e:
+        card = create_status_card("failed", "FAILED", "Error", str(e))
+        await ctx.reply(file=discord.File(card, "role_err.png"))
+
+
+async def run_clear(ctx, amount_str: str | None):
+    if not ctx.author.guild_permissions.manage_messages:
+        card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
+        await ctx.reply(file=discord.File(card, "failed_perm.png"))
+        return
+    if not amount_str or not amount_str.isdigit():
+        card = create_status_card("failed", "FAILED", "Usage: #clear <number>", "Example: مسح 20")
+        await ctx.reply(file=discord.File(card, "usage_clear.png"))
+        return
+
+    amount = max(1, min(500, int(amount_str)))
+    try:
+        deleted = await ctx.channel.purge(limit=amount + 1)
+        count = max(0, len(deleted) - 1)
+        card = create_status_card("clear", "CLEARED", "Messages Cleared", f"Deleted {count} messages")
+        msg = await ctx.channel.send(file=discord.File(card, "cleared.png"))
+        await asyncio.sleep(5)
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+    except Exception as e:
+        card = create_status_card("failed", "FAILED", "Error", str(e))
+        await ctx.reply(file=discord.File(card, "clear_err.png"))
+
+
+async def run_clear_bot(ctx):
+    if not ctx.author.guild_permissions.manage_messages:
+        card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
+        await ctx.reply(file=discord.File(card, "failed_perm.png"))
+        return
+
+    deleted_count = 0
+    try:
+        async for msg in ctx.channel.history(limit=None):
+            if msg.author.id == bot.user.id:
+                try:
+                    await msg.delete()
+                    deleted_count += 1
+                    await asyncio.sleep(0.25)
+                except Exception:
+                    pass
+        card = create_status_card("clear", "BOT CLEARED", "Bot Messages Deleted", f"Deleted {deleted_count} messages")
+        reply = await ctx.channel.send(file=discord.File(card, "clearbot.png"))
+        await asyncio.sleep(5)
+        try:
+            await reply.delete()
+        except Exception:
+            pass
+    except Exception as e:
+        card = create_status_card("failed", "FAILED", "Error", str(e))
+        await ctx.reply(file=discord.File(card, "clearbot_err.png"))
+
+
 async def run_lock(ctx):
     if not ctx.author.guild_permissions.manage_channels:
         card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
@@ -536,13 +683,14 @@ async def run_media_role(ctx, member: discord.Member | None):
             await ctx.reply(file=discord.File(card, "role_error.png"))
             return
 
+    av_bytes = await target.display_avatar.read() if target.display_avatar else None
     try:
         if role in target.roles:
             await target.remove_roles(role, reason=f"Toggled by {ctx.author}")
-            card = create_status_card("locked", "ROLE REMOVED", "Removed Media Role", f"{target.display_name} - {role.name}")
+            card = create_status_card("role_remove", "ROLE REMOVED", "Removed Media Role", f"{target.display_name} - {role.name}", av_bytes)
         else:
             await target.add_roles(role, reason=f"Toggled by {ctx.author}")
-            card = create_status_card("unlocked", "ROLE ADDED", "Added Media Role", f"{target.display_name} - {role.name}")
+            card = create_status_card("role_add", "ROLE ADDED", "Added Media Role", f"{target.display_name} - {role.name}", av_bytes)
         await ctx.reply(file=discord.File(card, "media_role.png"))
     except Exception as e:
         card = create_status_card("failed", "FAILED", "Error", str(e))
@@ -618,12 +766,36 @@ async def on_message(message: discord.Message):
         query = " ".join(parts[1:]) if len(parts) > 1 else None
         await run_unban(ctx, query)
         return
+    if cmd in ("kick", "طرد"):
+        reason = " ".join(parts[2:]) if len(parts) > 2 else "Kicked"
+        await run_kick(ctx, mention, reason)
+        return
+    if cmd in ("invite", "دعوة", "دعوه"):
+        await run_invite(ctx)
+        return
     if cmd in ("mute", "ميوت", "كتم"):
         dur = parts[2] if len(parts) >= 3 else (parts[1] if len(parts) == 2 and not mention else None)
         await run_mute(ctx, mention, dur)
         return
     if cmd in ("unmute", "تكلم", "فك_ميوت", "فك_كتم", "فكميوت", "فككتم"):
         await run_unmute(ctx, mention)
+        return
+    if cmd in ("role", "رول", "رتبة", "رتبه"):
+        role_query = parts[2] if len(parts) >= 3 else (parts[1] if len(parts) == 2 and not mention else None)
+        role = resolve_role(message.guild, message, role_query)
+        await run_role(ctx, mention, role, remove_only=False)
+        return
+    if cmd in ("unrole", "سحب_رول", "شيل_رول", "فك_رول", "سحبرول", "شيلرول"):
+        role_query = parts[2] if len(parts) >= 3 else (parts[1] if len(parts) == 2 and not mention else None)
+        role = resolve_role(message.guild, message, role_query)
+        await run_role(ctx, mention, role, remove_only=True)
+        return
+    if cmd in ("clear", "مسح", "purge"):
+        amt = parts[1] if len(parts) > 1 else None
+        await run_clear(ctx, amt)
+        return
+    if cmd in ("clearbot", "امسحلي", "امسح_لي", "امسحلي_رسايلك"):
+        await run_clear_bot(ctx)
         return
     if cmd in ("قفل", "lock"):
         await run_lock(ctx)
