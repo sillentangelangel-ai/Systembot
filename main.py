@@ -1,9 +1,9 @@
 import os
 import io
 import re
+import json
 import asyncio
 from datetime import timedelta
-import aiohttp
 from aiohttp import web
 import discord
 from discord.ext import commands
@@ -14,38 +14,88 @@ import arabic_reshaper
 from bidi.algorithm import get_display
 
 # =====================================================================
-# إعداد البوت والـ Intents
+# إعدادات البوت والملفات
 # =====================================================================
+PREFIX = "#"
+STATS_FILE = "stats_data.json"
+MEDIA_ROLE_NAMES = ["صور", "Media", "Photos", "Images"]
+
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
 intents.guilds = True
+intents.voice_states = True
 
-bot = commands.Bot(command_prefix="#", intents=intents, help_command=None)
+bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
 
-# أكواد Lucide SVG المطلوبة لتحويلها إلى PNG ورفعها تلقائياً كإيموجيات للبوت
 LUCIDE_SVGS = {
     "lucide_info": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="Gray" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>',
     "lucide_msg_off": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="Gray" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 19H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.7.7 0 0 1 2 21.286V5a2 2 0 0 1 1.184-1.826"/><path d="m2 2 20 20"/><path d="M8.656 3H20a2 2 0 0 1 2 2v11.344"/></svg>',
     "lucide_file_text": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="Gray" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>',
 }
 
-# قاموس لتخزين الإيموجيات بعد التحويل والرفع
 BOT_EMOJIS = {}
+voice_sessions = {}
 
 
+# =====================================================================
+# حفظ وقراءة إحصائيات التفاعل الحقيقية
+# =====================================================================
+def load_stats() -> dict:
+    if os.path.exists(STATS_FILE):
+        try:
+            with open(STATS_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def save_stats(data: dict):
+    try:
+        with open(STATS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"Stats save error: {e}")
+
+
+STATS = load_stats()
+
+
+def get_user_stats(guild_id: int, user_id: int) -> dict:
+    g_key = str(guild_id)
+    u_key = str(user_id)
+    STATS.setdefault(g_key, {})
+    STATS[g_key].setdefault(u_key, {"chat": 0, "voice_seconds": 0})
+    return STATS[g_key][u_key]
+
+
+def add_chat_msg(guild_id: int, user_id: int):
+    st = get_user_stats(guild_id, user_id)
+    st["chat"] += 1
+    save_stats(STATS)
+
+
+def add_voice_seconds(guild_id: int, user_id: int, seconds: int):
+    if seconds <= 0:
+        return
+    st = get_user_stats(guild_id, user_id)
+    st["voice_seconds"] += seconds
+    save_stats(STATS)
+
+
+# =====================================================================
+# تشكيل النصوص والخطوط وتحويل Lucide SVG إلى PNG
+# =====================================================================
 def shape_ar(text: str) -> str:
-    """تشكيل وعكس النص العربي ليظهر متصلاً وصحيحاً داخل الصور"""
     if not text:
         return ""
     if any("\u0600" <= ch <= "\u06FF" for ch in text):
-        reshaped = arabic_reshaper.reshape(text)
-        return get_display(reshaped)
+        return get_display(arabic_reshaper.reshape(text))
     return text
 
 
 def get_font(size: int) -> ImageFont.FreeTypeFont:
-    """البحث عن خط يدعم العربية والإنجليزية على النظام أو في مجلد المشروع"""
     font_paths = [
         "Cairo-Bold.ttf",
         "Cairo-Regular.ttf",
@@ -64,28 +114,23 @@ def get_font(size: int) -> ImageFont.FreeTypeFont:
 
 
 async def setup_lucide_emojis():
-    """تحويل أكواد Lucide SVG إلى PNG ورفعها تلقائياً لإيموجيات البوت"""
     try:
         existing_emojis = await bot.fetch_application_emojis()
         existing_map = {e.name: e for e in existing_emojis}
-
         for name, svg_data in LUCIDE_SVGS.items():
             png_bytes = cairosvg.svg2png(bytestring=svg_data.encode("utf-8"))
             with open(f"{name}.png", "wb") as f:
                 f.write(png_bytes)
-
             if name in existing_map:
                 BOT_EMOJIS[name] = existing_map[name]
             else:
-                created = await bot.create_application_emoji(name=name, image=png_bytes)
-                BOT_EMOJIS[name] = created
-        print("Lucide SVG converted to PNG and synced with Bot Application Emojis.")
+                BOT_EMOJIS[name] = await bot.create_application_emoji(name=name, image=png_bytes)
     except Exception as e:
         print(f"Emoji sync note: {e}")
 
 
 # =====================================================================
-# رسم الأيقونات الهندسية النظيفة داخل البطاقات (بدون إيموجيات آيفون)
+# رسم الكروت (بدون إيموجيات آيفون)
 # =====================================================================
 def draw_vector_icon(draw: ImageDraw.Draw, icon_type: str, cx: int, cy: int):
     color = (255, 255, 255, 255)
@@ -95,46 +140,36 @@ def draw_vector_icon(draw: ImageDraw.Draw, icon_type: str, cx: int, cy: int):
         s = 12
         draw.line([(cx - s, cy - s), (cx + s, cy + s)], fill=color, width=w)
         draw.line([(cx + s, cy - s), (cx - s, cy + s)], fill=color, width=w)
-
     elif icon_type == "ban":
         r = 15
         draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=color, width=w)
         draw.line([(cx - 10, cy - 10), (cx + 10, cy + 10)], fill=color, width=w)
-
     elif icon_type == "muted":
         draw.polygon(
             [(cx - 14, cy - 5), (cx - 7, cy - 5), (cx + 1, cy - 12),
              (cx + 1, cy + 12), (cx - 7, cy + 5), (cx - 14, cy + 5)],
-            outline=color,
-            width=2,
+            outline=color, width=2,
         )
         draw.line([(cx + 6, cy - 5), (cx + 14, cy + 5)], fill=color, width=2)
         draw.line([(cx + 14, cy - 5), (cx + 6, cy + 5)], fill=color, width=2)
-
     elif icon_type == "unmuted":
         draw.polygon(
             [(cx - 14, cy - 5), (cx - 7, cy - 5), (cx + 1, cy - 12),
              (cx + 1, cy + 12), (cx - 7, cy + 5), (cx - 14, cy + 5)],
-            outline=color,
-            width=2,
+            outline=color, width=2,
         )
         draw.arc([cx + 2, cy - 7, cx + 10, cy + 7], start=-60, end=60, fill=color, width=2)
         draw.arc([cx + 5, cy - 11, cx + 16, cy + 11], start=-60, end=60, fill=color, width=2)
-
     elif icon_type == "locked":
         draw.rounded_rectangle([cx - 11, cy - 2, cx + 11, cy + 13], radius=3, outline=color, width=2)
         draw.arc([cx - 7, cy - 13, cx + 7, cy + 2], start=180, end=360, fill=color, width=2)
         draw.ellipse([cx - 2, cy + 3, cx + 2, cy + 7], fill=color)
-
     elif icon_type == "unlocked":
         draw.rounded_rectangle([cx - 11, cy - 2, cx + 11, cy + 13], radius=3, outline=color, width=2)
         draw.arc([cx - 7, cy - 15, cx + 7, cy], start=180, end=330, fill=color, width=2)
         draw.ellipse([cx - 2, cy + 3, cx + 2, cy + 7], fill=color)
 
 
-# =====================================================================
-# توليد بطاقات الحالة (Ban / Mute / Unmute / Lock / Unlock / Failed)
-# =====================================================================
 def create_status_card(status_type: str, badge_text: str, title: str, subtitle: str, user_avatar_bytes=None):
     width, height = 650, 160
     img = Image.new("RGBA", (width, height), (20, 21, 25, 255))
@@ -161,9 +196,9 @@ def create_status_card(status_type: str, badge_text: str, title: str, subtitle: 
     draw.text((125, 36), badge_text.upper(), fill=border_color, font=font_badge, anchor="lm")
     draw.text((125, 68), shape_ar(title), fill=(255, 255, 255, 255), font=font_title, anchor="lm")
 
-    lines = subtitle.split("\n")
-    for idx, line in enumerate(lines):
-        draw.text((125, 98 + (idx * 20)), shape_ar(line), fill=(165, 165, 170, 255), font=font_sub, anchor="lm")
+    for idx, line in enumerate(subtitle.split("\n")):
+        if line:
+            draw.text((125, 98 + (idx * 20)), shape_ar(line), fill=(165, 165, 170, 255), font=font_sub, anchor="lm")
 
     if user_avatar_bytes:
         try:
@@ -172,19 +207,16 @@ def create_status_card(status_type: str, badge_text: str, title: str, subtitle: 
             ImageDraw.Draw(mask).ellipse([0, 0, 76, 76], fill=255)
             draw.ellipse([width - 110, 32, width - 30, 112], outline=border_color, width=3)
             img.paste(av_img, (width - 108, 34), mask)
-        except Exception as e:
-            print(f"Avatar error: {e}")
+        except Exception:
+            pass
 
-    output = io.BytesIO()
-    img.save(output, format="PNG")
-    output.seek(0)
-    return output
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    out.seek(0)
+    return out
 
 
-# =====================================================================
-# توليد كرت الإحصائيات / البروفايل (بدون إيموجيات آيفون)
-# =====================================================================
-def create_profile_card(username, avatar_bytes, level_text="1", voice_prog=0.75, chat_prog=0.55):
+def create_profile_card(username: str, avatar_bytes, level: int, voice_minutes: int, chat_msgs: int, has_media_role: bool):
     width, height = 720, 240
     img = Image.new("RGBA", (width, height), (20, 20, 25, 255))
     draw = ImageDraw.Draw(img)
@@ -206,9 +238,12 @@ def create_profile_card(username, avatar_bytes, level_text="1", voice_prog=0.75,
     f_level = get_font(13)
     f_stat = get_font(12)
 
+    role_label = "ROLE OWNED" if has_media_role else "NO ROLE"
+    role_color = (220, 170, 60, 255) if has_media_role else (140, 140, 150, 255)
+
     draw.text((width - 120, 22), "ROLE ACCESS", fill=(160, 160, 180, 255), font=f_small)
-    draw.rounded_rectangle([width - 140, 50, width - 35, 76], radius=13, outline=(220, 170, 60, 255), width=2)
-    draw.text((width - 87, 63), "ROLE OWNED", fill=(220, 170, 60, 255), font=f_small, anchor="mm")
+    draw.rounded_rectangle([width - 140, 50, width - 35, 76], radius=13, outline=role_color, width=2)
+    draw.text((width - 87, 63), role_label, fill=role_color, font=f_small, anchor="mm")
 
     if avatar_bytes:
         try:
@@ -222,37 +257,29 @@ def create_profile_card(username, avatar_bytes, level_text="1", voice_prog=0.75,
 
     draw.text((145, 65), shape_ar(username), fill=(255, 255, 255, 255), font=f_name)
     draw.rounded_rectangle([145, 95, 205, 118], radius=11, fill=(210, 150, 40, 255))
-    draw.text((175, 106), f"LV {level_text}", fill=(20, 20, 25, 255), font=f_level, anchor="mm")
+    draw.text((175, 106), f"LV {level}", fill=(20, 20, 25, 255), font=f_level, anchor="mm")
 
-    # VOICE
-    draw.rounded_rectangle([148, 140, 156, 151], radius=4, outline=(50, 220, 200, 255), width=2)
-    draw.line([(152, 151), (152, 156)], fill=(50, 220, 200, 255), width=2)
-    draw.text((165, 142), "VOICE", fill=(50, 220, 200, 255), font=f_stat)
+    voice_prog = min(1.0, voice_minutes / 120.0)
+    chat_prog = min(1.0, chat_msgs / 250.0)
 
-    bar_v_w = int(270 * voice_prog)
+    draw.text((145, 142), "VOICE", fill=(50, 220, 200, 255), font=f_stat)
     draw.rounded_rectangle([220, 142, 490, 154], radius=6, fill=(40, 45, 60, 255))
-    draw.rounded_rectangle([220, 142, 220 + bar_v_w, 154], radius=6, fill=(40, 210, 180, 255))
-    draw.text((530, 146), f"{int(voice_prog * 100)}/s", fill=(200, 200, 220, 255), font=f_stat, anchor="lm")
-    draw.line([(634, 146), (639, 151), (648, 140)], fill=(50, 220, 150, 255), width=2)
+    draw.rounded_rectangle([220, 142, 220 + int(270 * voice_prog), 154], radius=6, fill=(40, 210, 180, 255))
+    draw.text((530, 146), f"{voice_minutes}m", fill=(200, 200, 220, 255), font=f_stat, anchor="lm")
 
-    # CHAT
-    draw.rounded_rectangle([146, 180, 158, 190], radius=3, outline=(230, 70, 170, 255), width=2)
-    draw.text((165, 182), "CHAT", fill=(230, 70, 170, 255), font=f_stat)
-
-    bar_c_w = int(270 * chat_prog)
+    draw.text((145, 182), "CHAT", fill=(230, 70, 170, 255), font=f_stat)
     draw.rounded_rectangle([220, 182, 490, 194], radius=6, fill=(40, 45, 60, 255))
-    draw.rounded_rectangle([220, 182, 220 + bar_c_w, 194], radius=6, fill=(230, 70, 170, 255))
-    draw.text((530, 186), f"{int(chat_prog * 100)}/s", fill=(200, 200, 220, 255), font=f_stat, anchor="lm")
-    draw.line([(634, 186), (639, 191), (648, 180)], fill=(50, 220, 150, 255), width=2)
+    draw.rounded_rectangle([220, 182, 220 + int(270 * chat_prog), 194], radius=6, fill=(230, 70, 170, 255))
+    draw.text((530, 186), f"{chat_msgs} msg", fill=(200, 200, 220, 255), font=f_stat, anchor="lm")
 
-    output = io.BytesIO()
-    img.save(output, format="PNG")
-    output.seek(0)
-    return output
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    out.seek(0)
+    return out
 
 
 # =====================================================================
-# قائمة اختيار سبب البان المنسدلة (بإيموجيات Lucide المحولة)
+# قائمة أسباب البان
 # =====================================================================
 class BanReasonSelect(Select):
     def __init__(self, author: discord.Member, target: discord.Member, av_bytes):
@@ -287,27 +314,14 @@ class BanReasonSelect(Select):
             await interaction.response.send_message("هذا الخيار مخصص لصاحب الأمر فقط.", ephemeral=True)
             return
 
-        selected_reason = self.values[0]
-
+        reason = self.values[0]
         try:
-            await self.target.ban(reason=f"{selected_reason} | By: {self.author}")
-            card = create_status_card(
-                status_type="ban",
-                badge_text="BANNED",
-                title="Banned",
-                subtitle=f"{self.target.display_name}\nReason: {selected_reason}",
-                user_avatar_bytes=self.av_bytes,
-            )
-            await interaction.response.edit_message(
-                attachments=[discord.File(card, filename="banned_confirmed.png")],
-                view=None,
-            )
+            await self.target.ban(reason=f"{reason} | By: {self.author}")
+            card = create_status_card("ban", "BANNED", "Banned", f"{self.target.display_name}\nReason: {reason}", self.av_bytes)
+            await interaction.response.edit_message(attachments=[discord.File(card, "banned.png")], view=None)
         except Exception as e:
             card = create_status_card("failed", "FAILED", "Error", str(e))
-            await interaction.response.edit_message(
-                attachments=[discord.File(card, filename="ban_error.png")],
-                view=None,
-            )
+            await interaction.response.edit_message(attachments=[discord.File(card, "ban_error.png")], view=None)
 
 
 class BanReasonView(View):
@@ -317,214 +331,322 @@ class BanReasonView(View):
 
 
 # =====================================================================
-# الأحداث والأوامر
+# دوال تنفيذ الأوامر (تُستدعى ببادئة وبدون بادئة)
 # =====================================================================
-@bot.event
-async def on_ready():
-    await setup_lucide_emojis()
-    print(f"Bot is online as {bot.user}")
+async def run_help(ctx):
+    p = PREFIX
+    embed = discord.Embed(
+        title="قائمة الأوامر (عربي / إنجليزي)",
+        description=f"البادئة الافتراضية: `{p}` — أغلب الأوامر تشتغل **ببادئة وبدون بادئة**. كما يدعم `.help`.",
+        color=0x2B2D31,
+    )
+    embed.add_field(
+        name="الحظر وفك الحظر",
+        value=(
+            f"• `{p}ban @user` / `برا @user` / `باند @user` — فتح قائمة أسباب الحظر\n"
+            f"• `{p}unban <ID/الاسم>` / `تعال <ID/الاسم>` / `فك_باند` / `فك_حظر` — فك الحظر"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="الكتم وفك الكتم",
+        value=(
+            f"• `{p}mute @user [10m]` / `ميوت @user [10m]` / `كتم @user [10m]` — كتم مؤقت\n"
+            f"• `{p}unmute @user` / `تكلم @user` / `فك_ميوت @user` / `فك_كتم @user` — فك الكتم"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="الرومات",
+        value=(
+            f"• `{p}lock` / `{p}قفل` / `قفل` — قفل الروم\n"
+            f"• `{p}unlock` / `{p}فتح` / `فتح` — فتح الروم"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="الرتب والإحصائيات",
+        value=(
+            f"• `{p}صور [@user]` / `صور [@user]` / `media` — تبديل رتبة الصور\n"
+            f"• `{p}avatar [@user]` / `avatar` / `أفاتار` — عرض صورة الحساب\n"
+            f"• `{p}profile [@user]` / `احصائيات` / `إحصائيات` — كرت التفاعل الحقيقي"
+        ),
+        inline=False,
+    )
+    await ctx.reply(embed=embed)
 
 
-@bot.event
-async def on_message(message: discord.Message):
-    if message.author.bot:
-        return
-
-    content = message.content.strip()
-
-    if content.startswith("برا ") or content == "برا":
-        ctx = await bot.get_context(message)
-        if message.mentions:
-            await ban_member(ctx, member=message.mentions[0])
-        else:
-            card = create_status_card("failed", "BANNED", "Usage", "#ban @user or برا @user")
-            await message.reply(file=discord.File(card, filename="usage_ban.png"))
-        return
-
-    if content == "قفل":
-        ctx = await bot.get_context(message)
-        await lock_channel(ctx)
-        return
-
-    if content == "فتح":
-        ctx = await bot.get_context(message)
-        await unlock_channel(ctx)
-        return
-
-    await bot.process_commands(message)
-
-
-@bot.command(name="ban")
-async def ban_member(ctx, member: discord.Member = None):
+async def run_ban(ctx, member: discord.Member | None):
     if not member:
-        card = create_status_card("failed", "BANNED", "Usage", "#ban @user or برا @user")
-        await ctx.reply(file=discord.File(card, filename="usage_ban.png"))
+        card = create_status_card("failed", "FAILED", "Usage", "#ban @user or برا @user or باند @user")
+        await ctx.reply(file=discord.File(card, "usage_ban.png"))
         return
-
     if not ctx.author.guild_permissions.ban_members:
         card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
-        await ctx.reply(file=discord.File(card, filename="failed_permission.png"))
+        await ctx.reply(file=discord.File(card, "failed_perm.png"))
         return
-
     if member.top_role >= ctx.author.top_role and ctx.author.id != ctx.guild.owner_id:
         card = create_status_card("failed", "FAILED", "You can not use this on a", "member higher than you")
-        await ctx.reply(file=discord.File(card, filename="failed_hierarchy.png"))
+        await ctx.reply(file=discord.File(card, "failed_hierarchy.png"))
         return
 
-    av_bytes = None
+    av_bytes = await member.display_avatar.read() if member.display_avatar else None
+    card = create_status_card("ban", "BANNED", "Ban", f"{member.display_name}\nChoose a reason from the menu below", av_bytes)
+    await ctx.reply(file=discord.File(card, "ban_prompt.png"), view=BanReasonView(ctx.author, member, av_bytes))
+
+
+async def run_unban(ctx, query: str | None):
+    if not query:
+        card = create_status_card("failed", "FAILED", "Usage: #unban <ID/Name>", "Example: تعال 123456789")
+        await ctx.reply(file=discord.File(card, "usage_unban.png"))
+        return
+    if not ctx.author.guild_permissions.ban_members:
+        card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
+        await ctx.reply(file=discord.File(card, "failed_perm.png"))
+        return
+
+    q = query.strip().lstrip("<@!").rstrip(">")
+    target_entry = None
     try:
-        av_bytes = await member.display_avatar.read()
-    except Exception:
-        pass
-
-    card = create_status_card(
-        status_type="ban",
-        badge_text="BANNED",
-        title="Ban",
-        subtitle=f"{member.display_name}\nChoose a reason from the menu below",
-        user_avatar_bytes=av_bytes,
-    )
-    view = BanReasonView(ctx.author, member, av_bytes)
-    await ctx.reply(file=discord.File(card, filename="ban_prompt.png"), view=view)
-
-
-@bot.command(name="mute")
-async def mute_member(ctx, member: discord.Member = None, duration: str = None):
-    if not member:
-        card = create_status_card("failed", "FAILED", "Usage: #mute @user [10m]", "")
-        await ctx.reply(file=discord.File(card, filename="usage_mute.png"))
+        async for entry in ctx.guild.bans():
+            u = entry.user
+            if (q.isdigit() and u.id == int(q)) or (u.name.lower() == q.lower()) or (str(u).lower() == q.lower()):
+                target_entry = entry
+                break
+    except Exception as e:
+        card = create_status_card("failed", "FAILED", "Error", str(e))
+        await ctx.reply(file=discord.File(card, "unban_fetch_err.png"))
         return
 
+    if not target_entry:
+        card = create_status_card("failed", "FAILED", "Not Found", "User is not in ban list")
+        await ctx.reply(file=discord.File(card, "unban_not_found.png"))
+        return
+
+    u = target_entry.user
+    av_bytes = await u.display_avatar.read() if u.display_avatar else None
+    try:
+        await ctx.guild.unban(u, reason=f"Unbanned by {ctx.author}")
+        card = create_status_card("unmuted", "UNBANNED", "Unbanned", f"{u.name} ({u.id})", av_bytes)
+        await ctx.reply(file=discord.File(card, "unbanned.png"))
+    except Exception as e:
+        card = create_status_card("failed", "FAILED", "Error", str(e))
+        await ctx.reply(file=discord.File(card, "unban_err.png"))
+
+
+async def run_mute(ctx, member: discord.Member | None, duration: str | None):
+    if not member:
+        card = create_status_card("failed", "FAILED", "Usage: #mute @user [10m]", "Example: ميوت @user 10m")
+        await ctx.reply(file=discord.File(card, "usage_mute.png"))
+        return
     if not ctx.author.guild_permissions.moderate_members:
         card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
-        await ctx.reply(file=discord.File(card, filename="failed_permission.png"))
+        await ctx.reply(file=discord.File(card, "failed_perm.png"))
         return
-
     if member.top_role >= ctx.author.top_role and ctx.author.id != ctx.guild.owner_id:
         card = create_status_card("failed", "FAILED", "You can not use this on a", "member higher than you")
-        await ctx.reply(file=discord.File(card, filename="failed_hierarchy.png"))
+        await ctx.reply(file=discord.File(card, "failed_hierarchy.png"))
         return
 
     minutes = 10
     if duration:
-        match = re.match(r"(\d+)([mh])?", duration.lower())
-        if match:
-            val, unit = match.groups()
+        m = re.match(r"^(\d+)([mh])?$", duration.lower())
+        if m:
+            val, unit = m.groups()
             minutes = int(val) * 60 if unit == "h" else int(val)
 
-    av_bytes = None
-    try:
-        av_bytes = await member.display_avatar.read()
-    except Exception:
-        pass
-
+    av_bytes = await member.display_avatar.read() if member.display_avatar else None
     try:
         await member.timeout(timedelta(minutes=minutes), reason=f"Muted by {ctx.author}")
-        card = create_status_card(
-            status_type="muted",
-            badge_text="MUTED",
-            title="Muted",
-            subtitle=f"{member.display_name}\nDuration {minutes}m",
-            user_avatar_bytes=av_bytes,
-        )
-        await ctx.reply(file=discord.File(card, filename="muted.png"))
+        card = create_status_card("muted", "MUTED", "Muted", f"{member.display_name}\nDuration {minutes}m", av_bytes)
+        await ctx.reply(file=discord.File(card, "muted.png"))
     except Exception as e:
         card = create_status_card("failed", "FAILED", "Error", str(e))
-        await ctx.reply(file=discord.File(card, filename="failed_mute.png"))
+        await ctx.reply(file=discord.File(card, "error_mute.png"))
 
 
-@bot.command(name="unmute")
-async def unmute_member(ctx, member: discord.Member = None):
+async def run_unmute(ctx, member: discord.Member | None):
     if not member:
-        card = create_status_card("failed", "FAILED", "Usage: #unmute @user", "")
-        await ctx.reply(file=discord.File(card, filename="usage_unmute.png"))
+        card = create_status_card("failed", "FAILED", "Usage: #unmute @user", "Example: تكلم @user")
+        await ctx.reply(file=discord.File(card, "usage_unmute.png"))
         return
-
     if not ctx.author.guild_permissions.moderate_members:
         card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
-        await ctx.reply(file=discord.File(card, filename="failed_permission.png"))
+        await ctx.reply(file=discord.File(card, "failed_perm.png"))
+        return
+    if member.top_role >= ctx.author.top_role and ctx.author.id != ctx.guild.owner_id:
+        card = create_status_card("failed", "FAILED", "You can not use this on a", "member higher than you")
+        await ctx.reply(file=discord.File(card, "failed_hierarchy.png"))
         return
 
-    av_bytes = None
-    try:
-        av_bytes = await member.display_avatar.read()
-    except Exception:
-        pass
-
+    av_bytes = await member.display_avatar.read() if member.display_avatar else None
     try:
         await member.timeout(None, reason=f"Unmuted by {ctx.author}")
-        card = create_status_card(
-            status_type="unmuted",
-            badge_text="UNMUTED",
-            title="Unmuted",
-            subtitle=f"{member.display_name}",
-            user_avatar_bytes=av_bytes,
-        )
-        await ctx.reply(file=discord.File(card, filename="unmuted.png"))
+        card = create_status_card("unmuted", "UNMUTED", "Unmuted", f"{member.display_name}", av_bytes)
+        await ctx.reply(file=discord.File(card, "unmuted.png"))
     except Exception as e:
         card = create_status_card("failed", "FAILED", "Error", str(e))
-        await ctx.reply(file=discord.File(card, filename="failed_unmute.png"))
+        await ctx.reply(file=discord.File(card, "error_unmute.png"))
 
 
-@bot.command(name="قفل", aliases=["lock"])
-async def lock_channel(ctx):
+async def run_lock(ctx):
     if not ctx.author.guild_permissions.manage_channels:
         card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
-        await ctx.reply(file=discord.File(card, filename="failed_lock.png"))
+        await ctx.reply(file=discord.File(card, "failed_lock.png"))
         return
-
     overwrite = ctx.channel.overwrites_for(ctx.guild.default_role)
     overwrite.send_messages = False
     await ctx.channel.set_permissions(ctx.guild.default_role, overwrite=overwrite)
-
     card = create_status_card("locked", "LOCKED", "Channel locked", "Members can not send messages here")
-    await ctx.reply(file=discord.File(card, filename="locked.png"))
+    await ctx.reply(file=discord.File(card, "locked.png"))
 
 
-@bot.command(name="فتح", aliases=["unlock"])
-async def unlock_channel(ctx):
+async def run_unlock(ctx):
     if not ctx.author.guild_permissions.manage_channels:
         card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
-        await ctx.reply(file=discord.File(card, filename="failed_unlock.png"))
+        await ctx.reply(file=discord.File(card, "failed_unlock.png"))
         return
-
     overwrite = ctx.channel.overwrites_for(ctx.guild.default_role)
     overwrite.send_messages = True
     await ctx.channel.set_permissions(ctx.guild.default_role, overwrite=overwrite)
-
     card = create_status_card("unlocked", "UNLOCKED", "Channel unlocked", "Members can send messages again")
-    await ctx.reply(file=discord.File(card, filename="unlocked.png"))
+    await ctx.reply(file=discord.File(card, "unlocked.png"))
 
 
-@bot.command(name="avatar")
-async def show_avatar(ctx, member: discord.Member = None):
-    member = member or ctx.author
-    embed = discord.Embed(title=f"{member.name}", color=0x5865F2)
-    embed.set_image(url=member.display_avatar.url)
+async def run_avatar(ctx, member: discord.Member | None):
+    target = member or ctx.author
+    embed = discord.Embed(title=target.display_name, color=0x2B2D31)
+    embed.set_image(url=target.display_avatar.url)
     await ctx.reply(embed=embed)
 
 
-@bot.command(name="profile", aliases=["احصائيات", "صور"])
-async def show_profile(ctx, member: discord.Member = None):
-    member = member or ctx.author
-    av_bytes = None
-    try:
-        av_bytes = await member.display_avatar.read()
-    except Exception:
-        pass
+async def run_media_role(ctx, member: discord.Member | None):
+    target = member or ctx.author
+    if target != ctx.author and not ctx.author.guild_permissions.manage_roles:
+        card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
+        await ctx.reply(file=discord.File(card, "failed_role.png"))
+        return
 
-    card = create_profile_card(
-        username=member.name,
-        avatar_bytes=av_bytes,
-        level_text="3",
-        voice_prog=0.82,
-        chat_prog=0.64,
-    )
-    await ctx.reply(file=discord.File(card, filename="profile.png"))
+    role = discord.utils.find(lambda r: r.name in MEDIA_ROLE_NAMES, ctx.guild.roles)
+    if not role:
+        try:
+            role = await ctx.guild.create_role(name="صور", reason="Auto-created media role")
+        except Exception as e:
+            card = create_status_card("failed", "FAILED", "Role Error", str(e))
+            await ctx.reply(file=discord.File(card, "role_error.png"))
+            return
+
+    try:
+        if role in target.roles:
+            await target.remove_roles(role, reason=f"Toggled by {ctx.author}")
+            card = create_status_card("locked", "ROLE REMOVED", "Removed Media Role", f"{target.display_name} - {role.name}")
+        else:
+            await target.add_roles(role, reason=f"Toggled by {ctx.author}")
+            card = create_status_card("unlocked", "ROLE ADDED", "Added Media Role", f"{target.display_name} - {role.name}")
+        await ctx.reply(file=discord.File(card, "media_role.png"))
+    except Exception as e:
+        card = create_status_card("failed", "FAILED", "Error", str(e))
+        await ctx.reply(file=discord.File(card, "role_err2.png"))
+
+
+async def run_profile(ctx, member: discord.Member | None):
+    target = member or ctx.author
+    st = get_user_stats(ctx.guild.id, target.id)
+    voice_minutes = st["voice_seconds"] // 60
+    chat_msgs = st["chat"]
+    level = max(1, (chat_msgs // 50) + (voice_minutes // 30) + 1)
+    has_media_role = any(r.name in MEDIA_ROLE_NAMES for r in target.roles)
+    av_bytes = await target.display_avatar.read() if target.display_avatar else None
+
+    card = create_profile_card(target.display_name, av_bytes, level, voice_minutes, chat_msgs, has_media_role)
+    await ctx.reply(file=discord.File(card, "profile.png"))
 
 
 # =====================================================================
-# خادم الويب لـ Render و UptimeRobot + تشغيل البوت
+# تتبع التفاعل الصوتي والكتابي + دعم البادئة وبدونها
+# =====================================================================
+@bot.event
+async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+    if member.bot:
+        return
+    key = (member.guild.id, member.id)
+    now = asyncio.get_running_loop().time()
+
+    if before.channel is None and after.channel is not None:
+        voice_sessions[key] = now
+    elif before.channel is not None and after.channel is None:
+        start = voice_sessions.pop(key, None)
+        if start:
+            add_voice_seconds(member.guild.id, member.id, int(now - start))
+
+
+@bot.event
+async def on_ready():
+    await setup_lucide_emojis()
+    print(f"Bot ready: {bot.user}")
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot or not message.guild:
+        return
+
+    add_chat_msg(message.guild.id, message.author.id)
+    raw = message.content.strip()
+    if raw.startswith(PREFIX):
+        text = raw[len(PREFIX):].strip()
+    elif raw.startswith("."):
+        text = raw[1:].strip()
+    else:
+        text = raw
+
+    parts = text.split()
+    if not parts:
+        return
+
+    cmd = parts[0].lower()
+    mention = message.mentions[0] if message.mentions else None
+    ctx = await bot.get_context(message)
+
+    if cmd in ("help", "هيلب", "الاوامر", "الأوامر"):
+        await run_help(ctx)
+        return
+    if cmd in ("ban", "برا", "باند", "حظر"):
+        await run_ban(ctx, mention)
+        return
+    if cmd in ("unban", "تعال", "فك_باند", "فك_حظر", "فكباند", "فكحظر"):
+        query = " ".join(parts[1:]) if len(parts) > 1 else None
+        await run_unban(ctx, query)
+        return
+    if cmd in ("mute", "ميوت", "كتم"):
+        dur = parts[2] if len(parts) >= 3 else (parts[1] if len(parts) == 2 and not mention else None)
+        await run_mute(ctx, mention, dur)
+        return
+    if cmd in ("unmute", "تكلم", "فك_ميوت", "فك_كتم", "فكميوت", "فككتم"):
+        await run_unmute(ctx, mention)
+        return
+    if cmd in ("قفل", "lock"):
+        await run_lock(ctx)
+        return
+    if cmd in ("فتح", "unlock"):
+        await run_unlock(ctx)
+        return
+    if cmd in ("avatar", "أفاتار", "افاتار"):
+        await run_avatar(ctx, mention)
+        return
+    if cmd in ("صور", "media", "photos"):
+        await run_media_role(ctx, mention)
+        return
+    if cmd in ("profile", "احصائيات", "إحصائيات", "stats"):
+        await run_profile(ctx, mention)
+        return
+
+    if raw.startswith(PREFIX):
+        await bot.process_commands(message)
+
+
+# =====================================================================
+# خادم الويب لـ Render + تشغيل البوت
 # =====================================================================
 async def handle_health(request):
     return web.Response(text="Bot is running!", status=200)
@@ -536,8 +658,7 @@ async def start_web_server():
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.environ.get("PORT", 10000))
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
+    await web.TCPSite(runner, "0.0.0.0", port).start()
 
 
 async def main():
