@@ -22,13 +22,19 @@ SECURITY_FILE = "security_data.json"
 MEDIA_ROLE_NAMES = ["صور", "Media", "Photos", "Images"]
 SELF_LOG_DISCONNECT = True
 
-LOG_CHANNELS = {
+# حدد هنا رومات اللوقات بنفسك: ضع ID الروم (int) أو اسمه (str) أو None لتعطيل اللوق
+LOG_CHANNEL_CONFIG = {
     "mute": "mute-logs",
     "deafen": "deafen-logs",
     "move": "move-logs",
     "disconnect": "disconnect-logs",
     "security": "log-mklba",
     "mod": "mod-logs",
+    "message": "message-logs",
+    "channel": "channel-logs",
+    "member": "member-logs",
+    "role": "role-logs",
+    "ban": "ban-logs",
 }
 
 intents = discord.Intents.default()
@@ -40,7 +46,7 @@ intents.voice_states = True
 bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
 
 # =====================================================================
-# جميع أيقونات Lucide SVG (تُحول تلقائياً إلى PNG وتُرفع للبوت)
+# جميع أيقونات Lucide SVG (بدون إيموجيات آيفون)
 # =====================================================================
 LUCIDE_SVGS = {
     "lucide_shield_check": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>',
@@ -73,6 +79,7 @@ PNG_ICONS = {}
 voice_sessions = {}
 channel_start_times = {}
 bot_ignore_role_change = set()
+message_cache = {}
 
 
 def ic(name: str) -> str:
@@ -194,7 +201,7 @@ async def setup_lucide_emojis():
 
 
 # =====================================================================
-# رسم الكروت وصور اللوقات الصوتية والأمنية
+# رسم الكروت وصور اللوقات
 # =====================================================================
 def draw_vector_icon(draw: ImageDraw.Draw, icon_type: str, cx: int, cy: int):
     color = (255, 255, 255, 255)
@@ -292,7 +299,6 @@ def paste_round_avatar(img: Image.Image, av_bytes: bytes | None, x: int, y: int,
 
 
 async def build_voice_section_image(title: str, subtitle_icon: str, subtitle_text: str, duration_str: str, members_data: list[dict], extra_section: dict | None = None) -> io.BytesIO:
-    """توليد صورة الروم الصوتي (mute / deafen / move / disconnect) بنفس شكل الصور"""
     width = 620
     visible_members = members_data[:8]
     extra_count = max(0, len(members_data) - len(visible_members))
@@ -432,7 +438,6 @@ def create_security_summary_card(action_title: str, exec_name: str, exec_av, vic
 def create_profile_card(username: str, avatar_bytes, level: int, voice_minutes: int, chat_msgs: int, has_media_role: bool):
     width, height = 720, 240
     img = Image.new("RGBA", (width, height), (20, 20, 25, 255))
-    draw = ImageDraw.Draw(img)
 
     for x in range(width):
         r = int(25 + (x / width) * 20)
@@ -484,11 +489,16 @@ def create_profile_card(username: str, avatar_bytes, level: int, voice_minutes: 
 
 
 # =====================================================================
-# نظام اللوقات الصوتية والأمنية (إيمبد + صورة)
+# نظام اللوقات المحددة يدوياً + المكلبة
 # =====================================================================
 def get_log_channel(guild: discord.Guild, key: str) -> discord.TextChannel | None:
-    target_name = LOG_CHANNELS[key]
-    return discord.utils.find(lambda c: isinstance(c, discord.TextChannel) and c.name == target_name, guild.channels)
+    cfg = LOG_CHANNEL_CONFIG.get(key)
+    if not cfg:
+        return None
+    if isinstance(cfg, int) or (isinstance(cfg, str) and cfg.isdigit()):
+        ch = guild.get_channel(int(cfg))
+        return ch if isinstance(ch, discord.TextChannel) else None
+    return discord.utils.find(lambda c: isinstance(c, discord.TextChannel) and c.name == str(cfg), guild.channels)
 
 
 def format_duration_since(channel_id: int) -> str:
@@ -533,26 +543,41 @@ async def find_audit_executor(guild: discord.Guild, action: discord.AuditLogActi
     return None
 
 
-async def send_mod_log(guild: discord.Guild, title: str, icon_key: str, executor: discord.Member, target_text: str, details: str):
-    ch = get_log_channel(guild, "mod")
+async def send_embed_log(guild: discord.Guild, key: str, title: str, icon_key: str, fields_text: str, color: int = 0x2B2D31, thumb_url: str | None = None):
+    ch = get_log_channel(guild, key)
     if not ch:
         return
     embed = discord.Embed(
         title=f"{ic(icon_key)} {title}",
-        description=(
+        description=fields_text,
+        color=color,
+        timestamp=datetime.now(timezone.utc),
+    )
+    if thumb_url:
+        embed.set_thumbnail(url=thumb_url)
+    embed.set_footer(text=f"System Logs • {datetime.now().strftime('%B %d, %Y at %I:%M %p')}")
+    try:
+        await ch.send(embed=embed)
+    except Exception as e:
+        print(f"Log send error ({key}): {e}")
+
+
+async def send_mod_log(guild: discord.Guild, title: str, icon_key: str, executor: discord.Member, target_text: str, details: str):
+    await send_embed_log(
+        guild,
+        "mod",
+        title,
+        icon_key,
+        (
             f"{ic('lucide_users')} **Target:** {target_text}\n"
             f"{ic('lucide_shield_check')} **By:** {executor.mention}\n"
             f"{ic('lucide_info')} **Details:** {details}"
         ),
         color=0x2B2D31,
-        timestamp=datetime.now(timezone.utc),
     )
-    embed.set_footer(text=f"System • {datetime.now().strftime('%B %d, %Y at %I:%M %p')}")
-    await ch.send(embed=embed)
 
 
 async def handle_security_abuse(member: discord.Member, executor: discord.Member, action_label: str, channel: discord.VoiceChannel | discord.StageChannel | None, restored_roles: list[discord.Role] | None = None):
-    """مكلبة: إرجاع الإجراء/الرتب + سحب رتب المنفذ 84 ساعة + إيمبد وصورة في #log-mklba"""
     guild = member.guild
     if not executor or executor.bot or executor.id == guild.owner_id or executor.guild_permissions.administrator:
         return
@@ -724,7 +749,7 @@ class BanReasonView(View):
 
 
 # =====================================================================
-# دوال الأوامر (عربي + إنجليزي / ببادئة وبدون بادئة)
+# دوال الأوامر
 # =====================================================================
 def resolve_role(guild: discord.Guild, message: discord.Message, query: str | None) -> discord.Role | None:
     if message.role_mentions:
@@ -737,30 +762,6 @@ def resolve_role(guild: discord.Guild, message: discord.Message, query: str | No
         if r:
             return r
     return discord.utils.find(lambda r: r.name.lower() == q.lower(), guild.roles)
-
-
-async def run_setup_logs(ctx):
-    if not ctx.author.guild_permissions.manage_channels:
-        card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
-        await ctx.reply(file=discord.File(card, "failed_perm.png"))
-        return
-
-    guild = ctx.guild
-    category = discord.utils.get(guild.categories, name="System Logs")
-    if not category:
-        overwrites = {guild.default_role: discord.PermissionOverwrite(view_channel=False)}
-        category = await guild.create_category("System Logs", overwrites=overwrites)
-
-    created = []
-    for ch_name in LOG_CHANNELS.values():
-        existing = discord.utils.get(guild.text_channels, name=ch_name)
-        if not existing:
-            await guild.create_text_channel(ch_name, category=category)
-            created.append(f"#{ch_name}")
-
-    msg = f"Created: {', '.join(created)}" if created else "All log channels already exist"
-    card = create_status_card("unlocked", "LOGS READY", "Logs Configured", msg)
-    await ctx.reply(file=discord.File(card, "logs_setup.png"))
 
 
 async def run_help(ctx):
@@ -800,11 +801,11 @@ async def run_help(ctx):
         inline=False,
     )
     embed.add_field(
-        name=f"{ic('lucide_trash')} المسح واللوقات والإحصائيات",
+        name=f"{ic('lucide_trash')} المسح والإحصائيات",
         value=(
             f"• `{p}clear <عدد>` / `مسح <عدد>` — مسح عدد من الرسائل\n"
-            f"• `{p}clearbot` / `امسحلي` — مسح جميع رسائل البوت في الروم\n"
-            f"• `{p}setuplogs` / `تفعيل_اللوقات` — إنشاء رومات اللوقات تلقائياً\n"
+            f"• `امسحلي` / `امسحلي_رسايلك` — مسح رسائلك أنت فقط في الروم\n"
+            f"• `{p}clearbot` — مسح جميع رسائل البوت في الروم\n"
             f"• `{p}avatar [@user]` / `أفاتار` — صورة الحساب\n"
             f"• `{p}profile [@user]` / `احصائيات` — كرت التفاعل الحقيقي"
         ),
@@ -826,7 +827,6 @@ async def run_ban(ctx, member: discord.Member | None):
         card = create_status_card("failed", "FAILED", "You can not use this on a", "member higher than you")
         await ctx.reply(file=discord.File(card, "failed_hierarchy.png"))
         return
-
     av_bytes = await member.display_avatar.read() if member.display_avatar else None
     card = create_status_card("ban", "BANNED", "Ban", f"{member.display_name}\nChoose a reason from the menu below", av_bytes)
     await ctx.reply(file=discord.File(card, "ban_prompt.png"), view=BanReasonView(ctx.author, member, av_bytes))
@@ -841,35 +841,23 @@ async def run_unban(ctx, query: str | None):
         card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
         await ctx.reply(file=discord.File(card, "failed_perm.png"))
         return
-
     q = query.strip().lstrip("<@!").rstrip(">")
     target_entry = None
-    try:
-        async for entry in ctx.guild.bans():
-            u = entry.user
-            if (q.isdigit() and u.id == int(q)) or (u.name.lower() == q.lower()) or (str(u).lower() == q.lower()):
-                target_entry = entry
-                break
-    except Exception as e:
-        card = create_status_card("failed", "FAILED", "Error", str(e))
-        await ctx.reply(file=discord.File(card, "unban_fetch_err.png"))
-        return
-
+    async for entry in ctx.guild.bans():
+        u = entry.user
+        if (q.isdigit() and u.id == int(q)) or (u.name.lower() == q.lower()) or (str(u).lower() == q.lower()):
+            target_entry = entry
+            break
     if not target_entry:
         card = create_status_card("failed", "FAILED", "Not Found", "User is not in ban list")
         await ctx.reply(file=discord.File(card, "unban_not_found.png"))
         return
-
     u = target_entry.user
     av_bytes = await u.display_avatar.read() if u.display_avatar else None
-    try:
-        await ctx.guild.unban(u, reason=f"Unbanned by {ctx.author}")
-        card = create_status_card("unmuted", "UNBANNED", "Unbanned", f"{u.name} ({u.id})", av_bytes)
-        await ctx.reply(file=discord.File(card, "unbanned.png"))
-        await send_mod_log(ctx.guild, "Member Unbanned", "lucide_rotate_ccw", ctx.author, f"{u} (`{u.id}`)", "Unbanned")
-    except Exception as e:
-        card = create_status_card("failed", "FAILED", "Error", str(e))
-        await ctx.reply(file=discord.File(card, "unban_err.png"))
+    await ctx.guild.unban(u, reason=f"Unbanned by {ctx.author}")
+    card = create_status_card("unmuted", "UNBANNED", "Unbanned", f"{u.name} ({u.id})", av_bytes)
+    await ctx.reply(file=discord.File(card, "unbanned.png"))
+    await send_mod_log(ctx.guild, "Member Unbanned", "lucide_rotate_ccw", ctx.author, f"{u} (`{u.id}`)", "Unbanned")
 
 
 async def run_kick(ctx, member: discord.Member | None, reason: str = "Kicked"):
@@ -885,16 +873,11 @@ async def run_kick(ctx, member: discord.Member | None, reason: str = "Kicked"):
         card = create_status_card("failed", "FAILED", "You can not use this on a", "member higher than you")
         await ctx.reply(file=discord.File(card, "failed_hierarchy.png"))
         return
-
     av_bytes = await member.display_avatar.read() if member.display_avatar else None
-    try:
-        await member.kick(reason=f"{reason} | By: {ctx.author}")
-        card = create_status_card("kick", "KICKED", "Kicked", f"{member.display_name}", av_bytes)
-        await ctx.reply(file=discord.File(card, "kicked.png"))
-        await send_mod_log(ctx.guild, "Member Kicked", "lucide_log_out", ctx.author, f"{member} (`{member.id}`)", reason)
-    except Exception as e:
-        card = create_status_card("failed", "FAILED", "Error", str(e))
-        await ctx.reply(file=discord.File(card, "kick_err.png"))
+    await member.kick(reason=f"{reason} | By: {ctx.author}")
+    card = create_status_card("kick", "KICKED", "Kicked", f"{member.display_name}", av_bytes)
+    await ctx.reply(file=discord.File(card, "kicked.png"))
+    await send_mod_log(ctx.guild, "Member Kicked", "lucide_log_out", ctx.author, f"{member} (`{member.id}`)", reason)
 
 
 async def run_invite(ctx):
@@ -902,13 +885,9 @@ async def run_invite(ctx):
         card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
         await ctx.reply(file=discord.File(card, "failed_perm.png"))
         return
-    try:
-        inv = await ctx.channel.create_invite(max_uses=1, unique=True, reason=f"Requested by {ctx.author}")
-        card = create_status_card("unlocked", "INVITE", "Invite Created", f"Single-use invite for {ctx.channel.name}")
-        await ctx.reply(content=str(inv.url), file=discord.File(card, "invite.png"))
-    except Exception as e:
-        card = create_status_card("failed", "FAILED", "Error", str(e))
-        await ctx.reply(file=discord.File(card, "invite_err.png"))
+    inv = await ctx.channel.create_invite(max_uses=1, unique=True, reason=f"Requested by {ctx.author}")
+    card = create_status_card("unlocked", "INVITE", "Invite Created", f"Single-use invite for {ctx.channel.name}")
+    await ctx.reply(content=str(inv.url), file=discord.File(card, "invite.png"))
 
 
 async def run_mute(ctx, member: discord.Member | None, duration: str | None):
@@ -920,27 +899,17 @@ async def run_mute(ctx, member: discord.Member | None, duration: str | None):
         card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
         await ctx.reply(file=discord.File(card, "failed_perm.png"))
         return
-    if member.top_role >= ctx.author.top_role and ctx.author.id != ctx.guild.owner_id:
-        card = create_status_card("failed", "FAILED", "You can not use this on a", "member higher than you")
-        await ctx.reply(file=discord.File(card, "failed_hierarchy.png"))
-        return
-
     minutes = 10
     if duration:
         m = re.match(r"^(\d+)([mh])?$", duration.lower())
         if m:
             val, unit = m.groups()
             minutes = int(val) * 60 if unit == "h" else int(val)
-
     av_bytes = await member.display_avatar.read() if member.display_avatar else None
-    try:
-        await member.timeout(timedelta(minutes=minutes), reason=f"Muted by {ctx.author}")
-        card = create_status_card("muted", "MUTED", "Muted", f"{member.display_name}\nDuration {minutes}m", av_bytes)
-        await ctx.reply(file=discord.File(card, "muted.png"))
-        await send_mod_log(ctx.guild, "Member Muted", "lucide_mic_off", ctx.author, member.mention, f"Duration: {minutes}m")
-    except Exception as e:
-        card = create_status_card("failed", "FAILED", "Error", str(e))
-        await ctx.reply(file=discord.File(card, "error_mute.png"))
+    await member.timeout(timedelta(minutes=minutes), reason=f"Muted by {ctx.author}")
+    card = create_status_card("muted", "MUTED", "Muted", f"{member.display_name}\nDuration {minutes}m", av_bytes)
+    await ctx.reply(file=discord.File(card, "muted.png"))
+    await send_mod_log(ctx.guild, "Member Muted", "lucide_mic_off", ctx.author, member.mention, f"Duration: {minutes}m")
 
 
 async def run_unmute(ctx, member: discord.Member | None):
@@ -952,26 +921,16 @@ async def run_unmute(ctx, member: discord.Member | None):
         card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
         await ctx.reply(file=discord.File(card, "failed_perm.png"))
         return
-    if member.top_role >= ctx.author.top_role and ctx.author.id != ctx.guild.owner_id:
-        card = create_status_card("failed", "FAILED", "You can not use this on a", "member higher than you")
-        await ctx.reply(file=discord.File(card, "failed_hierarchy.png"))
-        return
-
     av_bytes = await member.display_avatar.read() if member.display_avatar else None
-    try:
-        await member.timeout(None, reason=f"Unmuted by {ctx.author}")
-        card = create_status_card("unmuted", "UNMUTED", "Unmuted", f"{member.display_name}", av_bytes)
-        await ctx.reply(file=discord.File(card, "unmuted.png"))
-        await send_mod_log(ctx.guild, "Member Unmuted", "lucide_mic", ctx.author, member.mention, "Timeout removed")
-    except Exception as e:
-        card = create_status_card("failed", "FAILED", "Error", str(e))
-        await ctx.reply(file=discord.File(card, "error_unmute.png"))
+    await member.timeout(None, reason=f"Unmuted by {ctx.author}")
+    card = create_status_card("unmuted", "UNMUTED", "Unmuted", f"{member.display_name}", av_bytes)
+    await ctx.reply(file=discord.File(card, "unmuted.png"))
+    await send_mod_log(ctx.guild, "Member Unmuted", "lucide_mic", ctx.author, member.mention, "Timeout removed")
 
 
 async def run_role(ctx, member: discord.Member | None, role: discord.Role | None, remove_only: bool = False):
     if not member or not role:
-        usage = "Usage: #unrole @user @role" if remove_only else "Usage: #role @user @role"
-        card = create_status_card("failed", "FAILED", usage, "Mention member and role")
+        card = create_status_card("failed", "FAILED", "Usage: #role @user @role", "Mention member and role")
         await ctx.reply(file=discord.File(card, "usage_role.png"))
         return
     if not ctx.author.guild_permissions.manage_roles:
@@ -982,7 +941,6 @@ async def run_role(ctx, member: discord.Member | None, role: discord.Role | None
         card = create_status_card("failed", "FAILED", "Role Hierarchy", "Role is higher than bot role")
         await ctx.reply(file=discord.File(card, "role_hier.png"))
         return
-
     av_bytes = await member.display_avatar.read() if member.display_avatar else None
     bot_ignore_role_change.add((ctx.guild.id, member.id))
     try:
@@ -995,9 +953,6 @@ async def run_role(ctx, member: discord.Member | None, role: discord.Role | None
             card = create_status_card("role_add", "ROLE ADDED", "Added Role", f"{member.display_name} - {role.name}", av_bytes)
             await send_mod_log(ctx.guild, "Role Added", "lucide_user_cog", ctx.author, member.mention, f"Added {role.mention}")
         await ctx.reply(file=discord.File(card, "role_result.png"))
-    except Exception as e:
-        card = create_status_card("failed", "FAILED", "Error", str(e))
-        await ctx.reply(file=discord.File(card, "role_err.png"))
     finally:
         await asyncio.sleep(1.0)
         bot_ignore_role_change.discard((ctx.guild.id, member.id))
@@ -1012,43 +967,74 @@ async def run_clear(ctx, amount_str: str | None):
         card = create_status_card("failed", "FAILED", "Usage: #clear <number>", "Example: مسح 20")
         await ctx.reply(file=discord.File(card, "usage_clear.png"))
         return
-
     amount = max(1, min(500, int(amount_str)))
+    deleted = await ctx.channel.purge(limit=amount + 1)
+    count = max(0, len(deleted) - 1)
+    card = create_status_card("clear", "CLEARED", "Messages Cleared", f"Deleted {count} messages")
+    await send_mod_log(ctx.guild, "Messages Cleared", "lucide_trash", ctx.author, ctx.channel.mention, f"Deleted {count} messages")
+    msg = await ctx.channel.send(file=discord.File(card, "cleared.png"))
+    await asyncio.sleep(5)
     try:
-        deleted = await ctx.channel.purge(limit=amount + 1)
-        count = max(0, len(deleted) - 1)
-        card = create_status_card("clear", "CLEARED", "Messages Cleared", f"Deleted {count} messages")
-        await send_mod_log(ctx.guild, "Messages Cleared", "lucide_trash", ctx.author, ctx.channel.mention, f"Deleted {count} messages")
-        msg = await ctx.channel.send(file=discord.File(card, "cleared.png"))
-        await asyncio.sleep(5)
-        try:
-            await msg.delete()
-        except Exception:
-            pass
-    except Exception as e:
-        card = create_status_card("failed", "FAILED", "Error", str(e))
-        await ctx.reply(file=discord.File(card, "clear_err.png"))
+        await msg.delete()
+    except Exception:
+        pass
 
 
-async def run_clear_bot(ctx):
-    if not ctx.author.guild_permissions.manage_messages:
-        card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
-        await ctx.reply(file=discord.File(card, "failed_perm.png"))
-        return
-
+async def run_clear_self(ctx, limit: int = 300):
+    """يمسح رسائل صاحب الأمر فقط في الروم الحالي"""
+    target_id = ctx.author.id
     deleted_count = 0
+    to_delete = []
+
     try:
-        async for msg in ctx.channel.history(limit=None):
-            if msg.author.id == bot.user.id:
+        async for msg in ctx.channel.history(limit=limit):
+            if msg.author.id == target_id:
+                to_delete.append(msg)
+
+        if not to_delete:
+            card = create_status_card("failed", "EMPTY", "No Messages", "لا توجد رسائل لك في آخر السجل")
+            reply = await ctx.reply(file=discord.File(card, "no_self_msgs.png"))
+            await asyncio.sleep(4)
+            try:
+                await reply.delete()
+            except Exception:
+                pass
+            return
+
+        now_utc = datetime.now(timezone.utc)
+        recent_msgs = [m for m in to_delete if (now_utc - m.created_at).days < 14]
+        older_msgs = [m for m in to_delete if (now_utc - m.created_at).days >= 14]
+
+        if recent_msgs and ctx.guild.me.guild_permissions.manage_messages:
+            for i in range(0, len(recent_msgs), 100):
+                chunk = recent_msgs[i:i + 100]
                 try:
-                    await msg.delete()
-                    deleted_count += 1
-                    await asyncio.sleep(0.25)
+                    await ctx.channel.delete_messages(chunk)
+                    deleted_count += len(chunk)
+                    await asyncio.sleep(0.5)
                 except Exception:
-                    pass
-        card = create_status_card("clear", "BOT CLEARED", "Bot Messages Deleted", f"Deleted {deleted_count} messages")
-        await send_mod_log(ctx.guild, "Bot Messages Cleared", "lucide_trash", ctx.author, ctx.channel.mention, f"Deleted {deleted_count} bot messages")
-        reply = await ctx.channel.send(file=discord.File(card, "clearbot.png"))
+                    older_msgs.extend(chunk)
+        else:
+            older_msgs.extend(recent_msgs)
+
+        for msg in older_msgs:
+            try:
+                await msg.delete()
+                deleted_count += 1
+                await asyncio.sleep(0.35)
+            except Exception:
+                pass
+
+        card = create_status_card("clear", "SELF CLEARED", "Your Messages Deleted", f"Deleted {deleted_count} of your messages")
+        await send_mod_log(
+            ctx.guild,
+            "Self Messages Cleared",
+            "lucide_trash",
+            ctx.author,
+            f"{ctx.author.mention} in {ctx.channel.mention}",
+            f"Deleted {deleted_count} own messages",
+        )
+        reply = await ctx.channel.send(file=discord.File(card, "clearself.png"))
         await asyncio.sleep(5)
         try:
             await reply.delete()
@@ -1056,7 +1042,31 @@ async def run_clear_bot(ctx):
             pass
     except Exception as e:
         card = create_status_card("failed", "FAILED", "Error", str(e))
-        await ctx.reply(file=discord.File(card, "clearbot_err.png"))
+        await ctx.reply(file=discord.File(card, "clearself_err.png"))
+
+
+async def run_clear_bot(ctx):
+    if not ctx.author.guild_permissions.manage_messages:
+        card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
+        await ctx.reply(file=discord.File(card, "failed_perm.png"))
+        return
+    deleted_count = 0
+    async for msg in ctx.channel.history(limit=None):
+        if msg.author.id == bot.user.id:
+            try:
+                await msg.delete()
+                deleted_count += 1
+                await asyncio.sleep(0.25)
+            except Exception:
+                pass
+    card = create_status_card("clear", "BOT CLEARED", "Bot Messages Deleted", f"Deleted {deleted_count} messages")
+    await send_mod_log(ctx.guild, "Bot Messages Cleared", "lucide_trash", ctx.author, ctx.channel.mention, f"Deleted {deleted_count} bot messages")
+    reply = await ctx.channel.send(file=discord.File(card, "clearbot.png"))
+    await asyncio.sleep(5)
+    try:
+        await reply.delete()
+    except Exception:
+        pass
 
 
 async def run_lock(ctx):
@@ -1094,20 +1104,9 @@ async def run_avatar(ctx, member: discord.Member | None):
 
 async def run_media_role(ctx, member: discord.Member | None):
     target = member or ctx.author
-    if target != ctx.author and not ctx.author.guild_permissions.manage_roles:
-        card = create_status_card("failed", "FAILED", "ما عندك صلاحية.", "")
-        await ctx.reply(file=discord.File(card, "failed_role.png"))
-        return
-
     role = discord.utils.find(lambda r: r.name in MEDIA_ROLE_NAMES, ctx.guild.roles)
     if not role:
-        try:
-            role = await ctx.guild.create_role(name="صور", reason="Auto-created media role")
-        except Exception as e:
-            card = create_status_card("failed", "FAILED", "Role Error", str(e))
-            await ctx.reply(file=discord.File(card, "role_error.png"))
-            return
-
+        role = await ctx.guild.create_role(name="صور", reason="Auto-created media role")
     av_bytes = await target.display_avatar.read() if target.display_avatar else None
     bot_ignore_role_change.add((ctx.guild.id, target.id))
     try:
@@ -1118,9 +1117,6 @@ async def run_media_role(ctx, member: discord.Member | None):
             await target.add_roles(role, reason=f"Toggled by {ctx.author}")
             card = create_status_card("role_add", "ROLE ADDED", "Added Media Role", f"{target.display_name} - {role.name}", av_bytes)
         await ctx.reply(file=discord.File(card, "media_role.png"))
-    except Exception as e:
-        card = create_status_card("failed", "FAILED", "Error", str(e))
-        await ctx.reply(file=discord.File(card, "role_err2.png"))
     finally:
         await asyncio.sleep(1.0)
         bot_ignore_role_change.discard((ctx.guild.id, target.id))
@@ -1134,51 +1130,269 @@ async def run_profile(ctx, member: discord.Member | None):
     level = max(1, (chat_msgs // 50) + (voice_minutes // 30) + 1)
     has_media_role = any(r.name in MEDIA_ROLE_NAMES for r in target.roles)
     av_bytes = await target.display_avatar.read() if target.display_avatar else None
-
     card = create_profile_card(target.display_name, av_bytes, level, voice_minutes, chat_msgs, has_media_role)
     await ctx.reply(file=discord.File(card, "profile.png"))
 
 
 # =====================================================================
-# مستمع سحب/تعديل الرتب (مكلبة الرتب)
+# مستمعات اللوقات الكاملة (رسائل - قنوات - أعضاء - رتب - بان - صوت)
 # =====================================================================
 @bot.event
+async def on_message_delete(message: discord.Message):
+    if not message.guild or message.author.bot:
+        return
+    cached = message_cache.pop(message.id, None)
+    content = message.content or (cached["content"] if cached else "*No text / Attachment*")
+    author = message.author
+    executor = await find_audit_executor(message.guild, discord.AuditLogAction.message_delete, author.id)
+    by_txt = executor.mention if executor else "Unknown / Self"
+    await send_embed_log(
+        message.guild,
+        "message",
+        "Message Deleted",
+        "lucide_trash",
+        (
+            f"{ic('lucide_users')} **Author:** {author.mention} (`{author.id}`)\n"
+            f"{ic('lucide_folder')} **Channel:** {message.channel.mention}\n"
+            f"{ic('lucide_shield_check')} **Deleted By:** {by_txt}\n"
+            f"{ic('lucide_file_text')} **Content:**\n```{content[:1500]}```"
+        ),
+        color=0xED4245,
+        thumb_url=author.display_avatar.url,
+    )
+
+
+@bot.event
+async def on_bulk_message_delete(messages: list[discord.Message]):
+    if not messages:
+        return
+    guild = messages[0].guild
+    channel = messages[0].channel
+    await send_embed_log(
+        guild,
+        "message",
+        "Bulk Messages Deleted",
+        "lucide_trash",
+        f"{ic('lucide_folder')} **Channel:** {channel.mention}\n{ic('lucide_info')} **Count:** `{len(messages)}`",
+        color=0xED4245,
+    )
+
+
+@bot.event
+async def on_message_edit(before: discord.Message, after: discord.Message):
+    if not after.guild or after.author.bot:
+        return
+    if before.content == after.content:
+        return
+    old_txt = before.content or "*Empty*"
+    new_txt = after.content or "*Empty*"
+    await send_embed_log(
+        after.guild,
+        "message",
+        "Message Edited",
+        "lucide_file_text",
+        (
+            f"{ic('lucide_users')} **Author:** {after.author.mention} (`{after.author.id}`)\n"
+            f"{ic('lucide_folder')} **Channel:** {after.channel.mention}\n"
+            f"**Before:**\n```{old_txt[:900]}```\n"
+            f"**After:**\n```{new_txt[:900]}```"
+        ),
+        color=0xF59E0B,
+        thumb_url=after.author.display_avatar.url,
+    )
+
+
+@bot.event
+async def on_guild_channel_create(channel: discord.abc.GuildChannel):
+    executor = await find_audit_executor(channel.guild, discord.AuditLogAction.channel_create, channel.id)
+    by_txt = executor.mention if executor else "Unknown"
+    await send_embed_log(
+        channel.guild,
+        "channel",
+        "Channel Created",
+        "lucide_folder",
+        f"**Name:** `{channel.name}` (`{channel.id}`)\n**Type:** `{channel.type}`\n**By:** {by_txt}",
+        color=0x22C55E,
+    )
+
+
+@bot.event
+async def on_guild_channel_delete(channel: discord.abc.GuildChannel):
+    executor = await find_audit_executor(channel.guild, discord.AuditLogAction.channel_delete, channel.id)
+    by_txt = executor.mention if executor else "Unknown"
+    await send_embed_log(
+        channel.guild,
+        "channel",
+        "Channel Deleted",
+        "lucide_trash",
+        f"**Name:** `{channel.name}` (`{channel.id}`)\n**Type:** `{channel.type}`\n**By:** {by_txt}",
+        color=0xED4245,
+    )
+
+
+@bot.event
+async def on_guild_channel_update(before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
+    changes = []
+    if before.name != after.name:
+        changes.append(f"**Name:** `{before.name}` -> `{after.name}`")
+    if getattr(before, "topic", None) != getattr(after, "topic", None):
+        changes.append("**Topic Updated**")
+    if not changes:
+        return
+    executor = await find_audit_executor(after.guild, discord.AuditLogAction.channel_update, after.id)
+    by_txt = executor.mention if executor else "Unknown"
+    await send_embed_log(
+        after.guild,
+        "channel",
+        "Channel Updated",
+        "lucide_info",
+        f"**Channel:** {after.mention}\n**By:** {by_txt}\n" + "\n".join(changes),
+        color=0x3B82F6,
+    )
+
+
+@bot.event
+async def on_member_join(member: discord.Member):
+    await send_embed_log(
+        member.guild,
+        "member",
+        "Member Joined",
+        "lucide_users",
+        f"**Member:** {member.mention} (`{member.id}`)\n**Account Created:** <t:{int(member.created_at.timestamp())}:R>",
+        color=0x22C55E,
+        thumb_url=member.display_avatar.url,
+    )
+
+
+@bot.event
+async def on_member_remove(member: discord.Member):
+    executor = await find_audit_executor(member.guild, discord.AuditLogAction.kick, member.id)
+    by_txt = f"Kicked by {executor.mention}" if executor else "Left server"
+    await send_embed_log(
+        member.guild,
+        "member",
+        "Member Left",
+        "lucide_log_out",
+        f"**Member:** {member} (`{member.id}`)\n**Status:** {by_txt}",
+        color=0xED4245,
+        thumb_url=member.display_avatar.url,
+    )
+
+
+@bot.event
+async def on_member_ban(guild: discord.Guild, user: discord.User):
+    executor = await find_audit_executor(guild, discord.AuditLogAction.ban, user.id)
+    by_txt = executor.mention if executor else "Unknown"
+    await send_embed_log(
+        guild,
+        "ban",
+        "Member Banned",
+        "lucide_gavel",
+        f"**User:** {user} (`{user.id}`)\n**By:** {by_txt}",
+        color=0xED4245,
+        thumb_url=user.display_avatar.url,
+    )
+
+
+@bot.event
+async def on_member_unban(guild: discord.Guild, user: discord.User):
+    executor = await find_audit_executor(guild, discord.AuditLogAction.unban, user.id)
+    by_txt = executor.mention if executor else "Unknown"
+    await send_embed_log(
+        guild,
+        "ban",
+        "Member Unbanned",
+        "lucide_rotate_ccw",
+        f"**User:** {user} (`{user.id}`)\n**By:** {by_txt}",
+        color=0x22C55E,
+        thumb_url=user.display_avatar.url,
+    )
+
+
+@bot.event
+async def on_guild_role_create(role: discord.Role):
+    executor = await find_audit_executor(role.guild, discord.AuditLogAction.role_create, role.id)
+    by_txt = executor.mention if executor else "Unknown"
+    await send_embed_log(role.guild, "role", "Role Created", "lucide_user_cog", f"**Role:** {role.mention} (`{role.id}`)\n**By:** {by_txt}", color=0x22C55E)
+
+
+@bot.event
+async def on_guild_role_delete(role: discord.Role):
+    executor = await find_audit_executor(role.guild, discord.AuditLogAction.role_delete, role.id)
+    by_txt = executor.mention if executor else "Unknown"
+    await send_embed_log(role.guild, "role", "Role Deleted", "lucide_trash", f"**Role:** `{role.name}` (`{role.id}`)\n**By:** {by_txt}", color=0xED4245)
+
+
+@bot.event
+async def on_guild_role_update(before: discord.Role, after: discord.Role):
+    if before.name == after.name and before.color == after.color:
+        return
+    executor = await find_audit_executor(after.guild, discord.AuditLogAction.role_update, after.id)
+    by_txt = executor.mention if executor else "Unknown"
+    await send_embed_log(after.guild, "role", "Role Updated", "lucide_user_cog", f"**Role:** {after.mention}\n**Name:** `{before.name}` -> `{after.name}`\n**By:** {by_txt}", color=0x3B82F6)
+
+
+@bot.event
 async def on_member_update(before: discord.Member, after: discord.Member):
+    if before.nick != after.nick:
+        await send_embed_log(
+            after.guild,
+            "member",
+            "Nickname Changed",
+            "lucide_users",
+            f"**Member:** {after.mention}\n**Before:** `{before.nick or before.name}`\n**After:** `{after.nick or after.name}`",
+            color=0x3B82F6,
+            thumb_url=after.display_avatar.url,
+        )
+
     if before.roles == after.roles:
         return
     if (after.guild.id, after.id) in bot_ignore_role_change:
         return
 
+    added_roles = [r for r in after.roles if r not in before.roles and not r.is_default()]
     removed_roles = [r for r in before.roles if r not in after.roles and not r.is_default() and not r.managed]
-    if not removed_roles:
-        return
 
     executor = await find_audit_executor(after.guild, discord.AuditLogAction.member_role_update, after.id)
-    if not executor or executor.bot or executor.id == after.guild.owner_id or executor.guild_permissions.administrator:
-        return
+    by_txt = executor.mention if executor else "Unknown"
 
-    restorable = [r for r in removed_roles if r < after.guild.me.top_role]
-    if restorable:
-        bot_ignore_role_change.add((after.guild.id, after.id))
-        try:
-            await after.add_roles(*restorable, reason="Meklaba: reverted unauthorized role removal")
-        except Exception:
-            pass
-        await asyncio.sleep(1.0)
-        bot_ignore_role_change.discard((after.guild.id, after.id))
+    if added_roles:
+        await send_embed_log(
+            after.guild,
+            "role",
+            "Member Roles Added",
+            "lucide_user_cog",
+            f"**Member:** {after.mention}\n**Added:** {', '.join(r.mention for r in added_roles)}\n**By:** {by_txt}",
+            color=0x22C55E,
+        )
 
-    room = after.voice.channel if after.voice else None
-    await handle_security_abuse(after, executor, "Role Removal", room, restored_roles=restorable)
+    if removed_roles:
+        await send_embed_log(
+            after.guild,
+            "role",
+            "Member Roles Removed",
+            "lucide_user_cog",
+            f"**Member:** {after.mention}\n**Removed:** {', '.join(r.mention for r in removed_roles)}\n**By:** {by_txt}",
+            color=0xF59E0B,
+        )
+        if executor and not executor.bot and executor.id != after.guild.owner_id and not executor.guild_permissions.administrator:
+            restorable = [r for r in removed_roles if r < after.guild.me.top_role]
+            if restorable:
+                bot_ignore_role_change.add((after.guild.id, after.id))
+                try:
+                    await after.add_roles(*restorable, reason="Meklaba: reverted unauthorized role removal")
+                except Exception:
+                    pass
+                await asyncio.sleep(1.0)
+                bot_ignore_role_change.discard((after.guild.id, after.id))
+            room = after.voice.channel if after.voice else None
+            await handle_security_abuse(after, executor, "Role Removal", room, restored_roles=restorable)
 
 
-# =====================================================================
-# مستمع الحالات الصوتية (تتبع التفاعل + إيمبد وصورة + المكلبة)
-# =====================================================================
 @bot.event
 async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
     if member.bot:
         return
-
     guild = member.guild
     key = (guild.id, member.id)
     now = asyncio.get_running_loop().time()
@@ -1195,7 +1409,6 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
 
     footer_str = f"System • {datetime.now().strftime('%B %d, %Y at %I:%M %p')}"
 
-    # 1. Server Mute / Unmute
     if before.mute != after.mute:
         executor = await find_audit_executor(guild, discord.AuditLogAction.member_update, member.id)
         by_text = executor.mention if executor else member.mention
@@ -1216,7 +1429,6 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
                 emb.set_image(url="attachment://voice_log.png")
                 emb.set_footer(text=footer_str)
                 await ch.send(embed=emb, file=discord.File(card, "voice_log.png"))
-
             if executor and executor.id != member.id:
                 try:
                     await member.edit(mute=False, reason="Meklaba: reverted unauthorized voice mute")
@@ -1235,7 +1447,6 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
                 emb.set_footer(text=footer_str)
                 await ch.send(embed=emb, file=discord.File(card, "voice_log.png"))
 
-    # 2. Server Deafen / Undeafen
     if before.deaf != after.deaf:
         executor = await find_audit_executor(guild, discord.AuditLogAction.member_update, member.id)
         by_text = executor.mention if executor else member.mention
@@ -1256,7 +1467,6 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
                 emb.set_image(url="attachment://voice_log.png")
                 emb.set_footer(text=footer_str)
                 await ch.send(embed=emb, file=discord.File(card, "voice_log.png"))
-
             if executor and executor.id != member.id:
                 try:
                     await member.edit(deafen=False, reason="Meklaba: reverted unauthorized voice deafen")
@@ -1275,7 +1485,6 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
                 emb.set_footer(text=footer_str)
                 await ch.send(embed=emb, file=discord.File(card, "voice_log.png"))
 
-    # 3. Member Moved
     if before.channel is not None and after.channel is not None and before.channel.id != after.channel.id:
         executor = await find_audit_executor(guild, discord.AuditLogAction.member_move)
         by_text = executor.mention if executor else member.mention
@@ -1311,13 +1520,11 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
             emb.set_footer(text=footer_str)
             await ch.send(embed=emb, file=discord.File(card, "move_log.png"))
 
-    # 4. Member Disconnected
     if before.channel is not None and after.channel is None:
         executor = await find_audit_executor(guild, discord.AuditLogAction.member_disconnect, member.id)
         is_self = (executor is None or executor.id == member.id)
         by_text = member.mention if is_self else executor.mention
         by_name = "Self" if is_self else executor.display_name
-
         ch = get_log_channel(guild, "disconnect")
         if ch and (not is_self or SELF_LOG_DISCONNECT):
             snap = await collect_members_snapshot(before.channel)
@@ -1340,13 +1547,12 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
             emb.set_image(url="attachment://disconnect_log.png")
             emb.set_footer(text=footer_str)
             await ch.send(embed=emb, file=discord.File(card, "disconnect_log.png"))
-
         if not is_self:
             await handle_security_abuse(member, executor, "Voice Disconnect", before.channel)
 
 
 # =====================================================================
-# التشغيل ومعالجة الرسائل (عربي + إنجليزي / ببادئة وبدون بادئة)
+# التشغيل ومعالجة الرسائل
 # =====================================================================
 @bot.event
 async def on_ready():
@@ -1360,6 +1566,11 @@ async def on_ready():
 async def on_message(message: discord.Message):
     if message.author.bot or not message.guild:
         return
+
+    message_cache[message.id] = {"content": message.content, "author_id": message.author.id}
+    if len(message_cache) > 5000:
+        oldest_key = next(iter(message_cache))
+        message_cache.pop(oldest_key, None)
 
     add_chat_msg(message.guild.id, message.author.id)
     raw = message.content.strip()
@@ -1380,9 +1591,6 @@ async def on_message(message: discord.Message):
 
     if cmd in ("help", "هيلب", "الاوامر", "الأوامر"):
         await run_help(ctx)
-        return
-    if cmd in ("setuplogs", "تفعيل_اللوقات", "اللوقات", "لوقات"):
-        await run_setup_logs(ctx)
         return
     if cmd in ("ban", "برا", "باند", "حظر"):
         await run_ban(ctx, mention)
@@ -1419,7 +1627,10 @@ async def on_message(message: discord.Message):
         amt = parts[1] if len(parts) > 1 else None
         await run_clear(ctx, amt)
         return
-    if cmd in ("clearbot", "امسحلي", "امسح_لي", "امسحلي_رسايلك"):
+    if cmd in ("امسحلي", "امسح_لي", "امسحلي_رسايلك"):
+        await run_clear_self(ctx)
+        return
+    if cmd in ("clearbot",):
         await run_clear_bot(ctx)
         return
     if cmd in ("قفل", "lock"):
